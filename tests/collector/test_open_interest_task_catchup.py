@@ -19,6 +19,7 @@ from quasar_market_data.collector.kline_source import SourceError
 from quasar_market_data.collector.open_interest_reader import OpenInterestReadError
 from quasar_market_data.collector.open_interest_task import OpenInterestWriterUnusable
 from quasar_market_data.collector.open_interest_writer import OpenInterestWriteError
+from quasar_market_data.domain.open_interest_cadence import backfill_share, pace_limit_ms
 from quasar_market_data.domain.open_interest_holes import newest_expected_ms, oldest_allowed_ms
 from quasar_market_data.domain.open_interest_request import RETRIEVAL_HORIZON_MS
 from tests.collector.faulty_connection import Fault, FaultyConnection
@@ -29,6 +30,7 @@ from tests.collector.open_interest_task_fakes import (
     RecordingWriter,
     Rig,
     make_rig,
+    migrated_db,
     prefill,
     stored_times,
     symbols_of,
@@ -748,7 +750,7 @@ def test_with_realistic_request_latency_the_catch_up_still_gets_its_share(tmp_pa
         rig.source.rtt_ms = 50
         rig.align_to_next_wake()
         rig.start()
-        for _ in range(120):  # the round takes about 8 s of fake time (149 requests of 100 ms, two in flight)
+        for _ in range(120):  # the round takes about 4 s of fake time (149 requests of 100 ms, four in flight)
             await rig.t.settle()
             if rig.lines_with("oi-catchup"):
                 break
@@ -779,8 +781,8 @@ def test_rounds_past_their_deadline_are_skipped_counted_and_logged(tmp_path: Pat
 
 # ---- the pace rule of the backfill gate (ADR-0003 P-10, A-6 decision D-7; INV-151) ------------------------------------
 
-ROUND_DELAY_MS = 480  # a successful round request holds its slot this long (the measured 4.2 symbols/s at 2 slots)
-PACE_LIMIT_200_MS = 60_000  # pace_limit_ms(200)
+ROUND_DELAY_MS = 480  # a successful round request holds its slot this long (the A-6 model: 4.2 symbols/s per 2 slots)
+PACE_LIMIT_200_MS = 30_000  # pace_limit_ms(200) at four slots
 SECOND = 1_000 * NS_PER_MS
 
 
@@ -903,7 +905,7 @@ def test_the_round_line_reports_its_span_and_pace(tmp_path: Path) -> None:
     run(scenario)
 
 
-@pytest.mark.parametrize(("span_ms", "pace"), [(60_000, "ok"), (60_001, "slow")])
+@pytest.mark.parametrize(("span_ms", "pace"), [(30_000, "ok"), (30_001, "slow")])
 def test_the_round_line_judges_the_pace_with_the_gates_limit(span_ms: int, pace: str) -> None:
     report = task_module.OpenInterestRoundReport(
         boundary_ms=0,
@@ -949,6 +951,87 @@ def test_a_slow_round_does_not_propagate(tmp_path: Path) -> None:
         assert all(span <= PACE_LIMIT_200_MS / 1_000 for span in spans_s), spans_s
         assert saturated(rig.lines_with("oi-catchup")[2])  # the window before the last round filled the backfill
         assert counted_at(rig, wake3) + 201 > 400  # so the last round really met contention
+        await rig.stop_and_wait()
+
+    run(scenario)
+
+
+# ---- the first start after A-7: 322 retired series asked again (ADR-0003 A-7 section 2.6) ------------------------------
+
+ALL_SYMBOLS = symbols_of(522)
+RETIRED = ALL_SYMBOLS[200:]  # the 322 series A-6 retired: they miss their newest slots
+SHARE_640 = 66  # backfill_share(522, 640)
+PACE_LIMIT_522_MS = 78_600  # pace_limit_ms(522)
+
+
+async def first_start_rig(tmp_path: Path, missing: int, backfill_days: int) -> Rig:
+    """522 symbols at b = 640 (c = 1, round cost 574, share 66): 200 series stored up to the first round, 322 missing
+    their newest ``missing`` slots; every start counts in the real budget."""
+    t = ManualTime(idle_settle=True)
+    db = migrated_db(tmp_path, t.wall_ms() - 10 * DAY)
+    boundary = ((t.wall_ms() - 200_000) // STEP + 1) * STEP  # the first round's boundary (aligned below)
+    first = boundary - backfill_days * DAY - 12 * STEP
+    prefill(db, ALL_SYMBOLS[:200], range(first, boundary, STEP), t.wall_ms())
+    prefill(db, RETIRED, range(first, boundary - missing * STEP, STEP), t.wall_ms())
+    rig = await make_rig(
+        tmp_path,
+        symbols=ALL_SYMBOLS,
+        budget_per_5min=640,
+        count_budget_in_source=True,
+        db=db,
+        t=t,
+        backfill_days=backfill_days,
+    )
+    assert rig.config.cadence == 1 and rig.config.round_cost == 574
+    assert backfill_share(522, 640) == SHARE_640 and pace_limit_ms(522) == PACE_LIMIT_522_MS
+    rig.source.round_delay_ms = ROUND_DELAY_MS
+    rig.align_to_next_wake()
+    assert rig.t.wall_ms() == boundary + 200_000
+    return rig
+
+
+@pytest.mark.parametrize(("missing", "backfill_days"), [(60, 1), (2_016, 7)])
+def test_backfill_of_322_retired_series_does_not_delay_the_round(
+    tmp_path: Path, missing: int, backfill_days: int
+) -> None:
+    """The backfill saturated at its share of 66: after an on-schedule, on-pace round a round's starts wait at most
+    5 s in the limiter and the backfill starts at most 66 pages per 5 minutes; after a slow round (span above
+    ``pace_limit_ms(522)`` = 78 600 ms) or a late one the window starts no page."""
+
+    async def scenario() -> None:
+        rig = await first_start_rig(tmp_path, missing, backfill_days)
+        rig.start()
+        wake0 = await run_cycle(rig, 1)
+        await rig.advance_to_next_wake()
+        wake1 = await run_cycle(rig, 2)
+        for window in rig.lines_with("oi-catchup")[:2]:
+            assert saturated(window) and int(field(window, "pages")) <= SHARE_640, window
+        assert round_span(rig, wake0) <= PACE_LIMIT_522_MS * NS_PER_MS  # the previous round was on schedule, on pace
+        assert counted_at(rig, wake1) + 1 + 522 > 640  # not vacuous: the round's starts had to wait for expiries
+        natural, contended = round_starts(rig, wake0), round_starts(rig, wake1)
+        assert len(natural) == len(contended) == 522
+        assert max(later - first for first, later in zip(natural, contended, strict=True)) <= 5 * SECOND
+
+        rig.source.fail_symbols = set(ALL_SYMBOLS[:8])  # 8 slow failures (10 s): the round runs slower than its pace
+        rig.source.fail_delay_ms = 10_000
+        await rig.advance_to_next_wake()
+        wake2 = await run_cycle(rig, 3)
+        rig.source.fail_symbols = set()
+        assert round_span(rig, wake2) > PACE_LIMIT_522_MS * NS_PER_MS
+        assert field(rig.lines_with("oi-round")[2], "pace") == "slow"
+        slow_window = rig.lines_with("oi-catchup")[2]
+        assert field(slow_window, "pages") == "0" and field(slow_window, "end") == "previous-round"
+
+        wake = round_boundary(rig.lines_with("oi-round")[-1]) + STEP + 200_000
+        await rig.t.advance(wake - 1_000 - rig.t.wall_ms())
+        await rig.t.advance(1_000 + 10_000, late=True)  # the next wake-up comes 10 s late (tolerance 5 s)
+        await run_cycle(rig, 4)
+        late_round = rig.lines_with("oi-round")[3]
+        assert field(late_round, "late_ms") == "10000" and field(late_round, "pace") == "ok"  # late, not slow
+        late_window = rig.lines_with("oi-catchup")[3]
+        assert field(late_window, "pages") == "0" and field(late_window, "end") == "previous-round"
+
+        assert max_starts_in_any_window([call.at_ns for call in page_calls(rig)]) <= SHARE_640
         await rig.stop_and_wait()
 
     run(scenario)

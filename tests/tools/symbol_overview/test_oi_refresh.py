@@ -190,29 +190,77 @@ def with_period(row: Any, period: str | None) -> Any:
     return dataclasses.replace(row, open_interest_period=period, open_interest_known=True)
 
 
-def test_an_explicit_null_period_is_not_collected_and_gets_no_open_interest_call() -> None:
+def test_a_null_period_symbol_is_asked_and_a_200_answer_makes_it_frozen() -> None:
     plain = rows(3)
-    rs = [with_period(plain[0], "5m"), with_period(plain[1], None), plain[2]]  # listed, unlisted, older API
+    rs = [with_period(plain[0], "5m"), with_period(plain[1], None), plain[2]]  # listed, retired, older API
     fetch = StubFetch(stub_routes(rs, health_open_interest=HEALTHY))
 
     snapshot = run(fetch)
 
     asked = [q["symbol"] for q in queries(fetch, OI)]
-    assert sorted(asked) == sorted([rs[0].symbol, rs[2].symbol])  # the absent key is asked exactly as before
+    assert sorted(asked) == sorted(r.symbol for r in rs)  # the null symbol is asked like any other (ADR-0003 A-7)
     symbols = by_symbol(snapshot)
-    assert symbols[rs[1].symbol]["open_interest"]["state"] == "not_collected"
-    assert symbols[rs[1].symbol]["open_interest"]["strip"] is None
+    frozen = symbols[rs[1].symbol]["open_interest"]
+    assert frozen["state"] == "frozen"
+    assert [r["code"] for r in frozen["reasons"]] == ["frozen"]
+    assert frozen["strip"] is None
+    assert frozen["newest_time_ms"] is not None and frozen["as_of_ms"] is not None
     assert symbols[rs[0].symbol]["open_interest"]["state"] == "ok"
     assert symbols[rs[2].symbol]["open_interest"]["state"] == "ok"
     assert all(s["state"] == "ok" for s in symbols.values())  # the candle headline is untouched
     summary = body_of(snapshot)["open_interest"]["summary"]
-    assert (summary["not_collected"], summary["ok"], summary["total"]) == (1, 2, 3)
+    assert (summary["frozen"], summary["ok"], summary["not_collected"], summary["total"]) == (1, 2, 0, 3)
     assert list(body_of(snapshot)["summary"]) == ["total", *STATE_ORDER]  # the candle summary's keys do not change
     assert body_of(snapshot)["refresh"]["oi_not_asked"] == 0
     assert candle_part(snapshot.body) == baseline(rs)
 
 
-def test_a_not_collected_symbol_is_not_counted_as_not_asked_after_the_deadline() -> None:
+def test_a_null_period_symbol_with_unknown_series_is_not_collected() -> None:
+    plain = rows(2)
+    rs = [with_period(plain[0], "5m"), with_period(plain[1], None)]
+    fetch = StubFetch(
+        stub_routes(rs, health_open_interest=HEALTHY, open_interest={rs[1].symbol: error_reply(404, "unknown_series")})
+    )
+
+    snapshot = run(fetch)
+
+    assert fetch.count(OI) == 2
+    block = by_symbol(snapshot)[rs[1].symbol]["open_interest"]
+    assert block["state"] == "not_collected" and block["strip"] is None
+    assert [r["code"] for r in block["reasons"]] == ["not_collected"]
+    summary = body_of(snapshot)["open_interest"]["summary"]
+    assert (summary["not_collected"], summary["ok"], summary["frozen"], summary["total"]) == (1, 1, 0, 2)
+    assert candle_part(snapshot.body) == baseline(rs)
+
+
+@pytest.mark.parametrize(
+    ("reply", "detail"),
+    [
+        (error_reply(500, "internal_error"), "api_error:internal_error"),
+        (json_reply({"not": "an answer"}), "schema"),
+        (TransportError("timeout"), "transport:timeout"),
+        # only a 404 with ``unknown_series`` is "never stored": another 404 code or a 400 is a failure
+        (error_reply(404, "unsupported_series"), "api_error:unsupported_series"),
+        (error_reply(400, "invalid_parameter"), "api_error:invalid_parameter"),
+    ],
+    ids=["5xx", "malformed body", "transport error", "404 another code", "400"],
+)
+def test_a_null_period_symbol_whose_call_fails_is_unknown_never_not_collected_or_ok(reply: Reply, detail: str) -> None:
+    plain = rows(2)
+    rs = [with_period(plain[0], "5m"), with_period(plain[1], None)]
+    fetch = StubFetch(stub_routes(rs, health_open_interest=HEALTHY, open_interest={rs[1].symbol: reply}))
+
+    snapshot = run(fetch)
+
+    block = by_symbol(snapshot)[rs[1].symbol]["open_interest"]
+    assert block["state"] == "unknown"  # the tool fails closed: not `not_collected`, not `ok`, not `frozen`
+    assert block["reasons"][0]["detail"] == detail
+    summary = body_of(snapshot)["open_interest"]["summary"]
+    assert (summary["unknown"], summary["not_collected"], summary["frozen"], summary["ok"]) == (1, 0, 0, 1)
+    assert candle_part(snapshot.body) == baseline(rs)
+
+
+def test_a_null_period_symbol_not_reached_before_the_deadline_is_unknown_and_counted_as_not_asked() -> None:
     plain = rows(2)
     rs = [with_period(plain[0], None), plain[1]]
     clock = Clock()
@@ -226,9 +274,9 @@ def test_a_not_collected_symbol_is_not_counted_as_not_asked_after_the_deadline()
     snapshot = run(fetch, clock, concurrency=1, deadline_s=60.0)
 
     symbols = by_symbol(snapshot)
-    assert symbols[rs[0].symbol]["open_interest"]["state"] == "not_collected"
+    assert symbols[rs[0].symbol]["open_interest"]["state"] == "unknown"  # never `not_collected` without an answer
     assert symbols[rs[1].symbol]["open_interest"]["state"] == "unknown"
-    assert body_of(snapshot)["refresh"]["oi_not_asked"] == 1 and fetch.count(OI) == 0
+    assert body_of(snapshot)["refresh"]["oi_not_asked"] == 2 and fetch.count(OI) == 0
 
 
 def test_a_period_that_is_neither_null_nor_a_string_is_a_page_error_and_no_coverage_is_asked() -> None:

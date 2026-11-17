@@ -13,8 +13,9 @@ While paused or stopped ``check`` raises at once instead of waiting: a wait of u
 the caller decides whether to skip, wait or stop. Both signals are ``SourceError``, so a handler that only knows
 ``SourceError`` still fails closed.
 
-Two requests in flight together can both receive a 429; that is one pause, so the doubling advances once. A
-success of a request that was in flight when the 429 arrived neither shortens the pause nor resets the doubling.
+Several requests in flight together (up to four of open interest, ADR-0003 A-7, plus funding's two) can all receive
+a 429; that is one pause, so the doubling advances once. A success of a request that was in flight when the 429
+arrived neither shortens the pause nor resets the doubling.
 """
 
 import logging

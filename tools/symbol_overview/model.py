@@ -159,7 +159,8 @@ class InstrumentRow:
     newest_open_time_ms: int | None  # None: nothing stored
     # ``open_interest_period`` of ``/v1/instruments`` (ADR-0003 A-6). ``open_interest_known`` is False when the key is
     # absent (an API older than A-6): open interest is then asked and judged as before. When it is True, a None period
-    # is an explicit null: the symbol's open interest is not collected and is never asked.
+    # is an explicit null: the symbol's open interest is not collected. A-7: it is asked all the same, to tell a
+    # series that is no longer collected (``frozen``) from one that never was (``not_collected``).
     open_interest_period: str | None = None
     open_interest_known: bool = False
 

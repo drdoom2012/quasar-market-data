@@ -4,6 +4,7 @@ from collections.abc import Callable, Coroutine
 
 import pytest
 
+from quasar_market_data.collector.binance_usdm_open_interest import MAX_IN_FLIGHT
 from quasar_market_data.collector.open_interest_budget import WINDOW_MS, OpenInterestBudget
 from tests.collector.manual_time import NS_PER_MS, ManualTime, assert_no_leftover_tasks
 from tests.typing_helpers import untyped
@@ -157,6 +158,38 @@ def test_b_100_never_exceeded_with_rounds_retries_time_and_backfill_competing() 
         await asyncio.gather(*tasks)
         assert len(granted) == 1600
         assert max_starts_in_any_window(granted) == 100  # reached, never exceeded
+
+    run(scenario)
+
+
+def test_b_640_never_exceeded_with_four_slots_rounds_retries_time_and_backfill_competing() -> None:
+    """The shipped b = 640 with the adapter's four slots: a slot is taken before the budget and held 480 ms."""
+
+    async def scenario() -> None:
+        assert MAX_IN_FLIGHT == 4
+        t = ManualTime()
+        budget = OpenInterestBudget(640, t, t.sleep)
+        slots = asyncio.Semaphore(MAX_IN_FLIGHT)
+        granted: list[int] = []
+        active = {"now": 0, "peak": 0}
+
+        async def consumer(kind: int) -> None:
+            for _ in range(800):
+                async with slots:
+                    active["now"] += 1
+                    active["peak"] = max(active["peak"], active["now"])
+                    await grant(budget, t, granted)
+                    if kind != 2:
+                        await t.sleep(480)  # rounds, retries and backfill hold their slot; "time" asks at once
+                    active["now"] -= 1
+
+        tasks = [asyncio.create_task(consumer(kind)) for kind in range(4)]
+        while not all(task.done() for task in tasks):
+            await t.advance(7_000)
+        await asyncio.gather(*tasks)
+        assert len(granted) == 3200
+        assert active["peak"] == 4
+        assert max_starts_in_any_window(granted) == 640  # reached, never exceeded
 
     run(scenario)
 

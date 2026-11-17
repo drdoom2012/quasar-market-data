@@ -504,3 +504,108 @@ def test_without_javascript_the_placeholders_do_not_shimmer_for_ever() -> None:
 
 def test_the_age_line_is_not_a_live_region_that_speaks_every_second() -> None:
     assert 'id="status-line" role=' not in HTML
+
+
+# --- frozen (ADR-0003 A-7, design 2.7) ----------------------------------------------------------------------------------
+
+
+def frozen_row(name: str = "R", candle: str = "ok", ago_ms: int = 180_000) -> dict[str, Any]:
+    """A symbol whose open interest is no longer collected: its newest stored row is ``ago_ms`` before the API clock."""
+    row = sym(name, candle, "frozen", fund("ok"))
+    row["open_interest"]["reasons"] = [reason("frozen", 0, 0)]
+    row["open_interest"]["newest_time_ms"] = 1_792_677_000_000 - ago_ms
+    row["open_interest"]["as_of_ms"] = 1_792_677_000_000
+    row["open_interest"]["strip"] = None
+    return row
+
+
+@needs_node
+def test_frozen_ranks_between_behind_and_unverified_and_is_a_warning() -> None:
+    ranks = call("RANK_ORDER")
+
+    assert ranks.index("behind") + 1 == ranks.index("frozen") and ranks.index("frozen") + 1 == ranks.index("unverified")
+    assert call("OI_ORDER") == [
+        "no_data",
+        "unknown",
+        "stale",
+        "conflict",
+        "holes",
+        "behind",
+        "frozen",
+        "ok",
+        "not_collected",
+    ]
+    assert call("levelOf('frozen')") == "warn"
+    assert call("stateText('frozen')") == "frozen"
+    assert call("fine('frozen')") is False
+    assert re.search(r"\.s-behind\b[^{]*\.s-frozen|\.s-frozen\b[^{]*\.s-behind", HTML)  # the colour of `behind`
+
+
+@needs_node
+def test_a_frozen_symbol_is_a_counted_warning_problem() -> None:
+    row = frozen_row()
+    rows = [sym("A", "ok", "ok", fund("ok")), row]
+
+    assert call(f"oiStateOf({js(row)}, 'enabled')") == "frozen"  # never "unrecognised", the worst there is
+    assert call(f"isProblem({js(row)}, {BOTH})") is True
+    assert [s["symbol"] for s in call(f"problemSymbols({js(rows)}, {BOTH})")] == ["R"]
+    assert call(f"worstState({js(row)}, {BOTH})") == "frozen"
+    assert call(f"healthCounts({js(rows)}, {BOTH})") == {"total": 2, "ok": 1, "warn": 1, "bad": 0}
+    parts = call(f"partCoverage({js(rows)}, {BOTH})")
+    assert parts[1] == {"part": "openInterest", "active": True, "ok": 1, "total": 2, "note": None}  # it is counted
+    assert call(f"causeRows({js(rows)}, {BOTH})") == [
+        {"part": "openInterest", "state": "frozen", "count": 1, "level": "warn"}
+    ]
+
+
+@needs_node
+def test_a_frozen_symbol_ranks_below_behind_and_above_unverified() -> None:
+    rows = [
+        sym("U", "ok", "ok", fund("unverified")),
+        frozen_row("F"),
+        sym("B", "behind", "ok", fund("ok")),
+    ]
+
+    assert [s["symbol"] for s in call(f"problemSymbols({js(rows)}, {BOTH})")] == ["B", "F", "U"]
+
+
+@needs_node
+def test_the_frozen_reason_names_the_last_stored_time_and_the_age() -> None:
+    row = frozen_row(ago_ms=180_000)  # removed three minutes ago
+    newest = call(f"fmt({row['open_interest']['newest_time_ms']})")
+
+    lines = call(f"reasonLines({js(row)}, 'enabled', 'enabled')")
+
+    assert lines == [f"open interest: not collected any more; stored history ends at {newest}, 3 minutes ago"]
+    day = frozen_row(ago_ms=3 * 86_400_000)
+    assert call(f"reasonLines({js(day)}, 'enabled', 'enabled')")[0].endswith(", 3 days ago")
+    hour = frozen_row(ago_ms=2 * 3_600_000)
+    assert call(f"reasonLines({js(hour)}, 'enabled', 'enabled')")[0].endswith(", 2 hours ago")
+
+
+@needs_node
+def test_a_candle_or_funding_part_that_reports_frozen_is_unrecognised() -> None:
+    candle = sym("A", "frozen", "ok", fund("ok"))
+    funding = sym("B", "ok", "ok", fund("frozen"))
+
+    assert call(f"candleState({js(candle)})") == "unrecognised"
+    assert call(f"fundingStateOf({js(funding)}, 'enabled')") == "unrecognised"
+    assert call(f"worstState({js(candle)}, {BOTH})") == "unrecognised"
+    assert call(f"worstState({js(funding)}, {BOTH})") == "unrecognised"
+
+
+@needs_node
+def test_the_model_lists_a_frozen_symbol_in_attention_not_in_the_healthy_group() -> None:
+    data = js(
+        {
+            "symbols": [frozen_row("F"), sym("A", "ok", "ok", fund("ok"))],
+            "open_interest": {"status": "enabled"},
+            "funding_rate": {"status": "enabled"},
+        }
+    )
+
+    model = call(f"dashboardModel({data}, {js({'query': '', 'part': None, 'state': None})})")
+
+    assert [a["label"] for a in model["attention"]] == ["F"]
+    assert [h["label"] for h in model["healthy"]] == ["A"]
+    assert model["counts"] == {"total": 2, "ok": 1, "warn": 1, "bad": 0}

@@ -118,6 +118,15 @@ def part_not_collected() -> dict[str, object]:
     return {"status": "not_collected", "code": "", "detail": ""}
 
 
+def part_frozen(newest_time_ms: int, as_of_ms: int) -> dict[str, object]:
+    """The series is listed with ``open_interest_period: null`` but rows are stored (ADR-0003 A-7): no longer collected.
+
+    ``newest_ms`` is the newest stored row and ``as_of_ms`` the API clock of the coverage answer that said so; there
+    are no rows, because the detail shows nothing of a series that is no longer collected.
+    """
+    return {"status": "frozen", "code": "", "detail": "", "newest_ms": newest_time_ms, "as_of_ms": as_of_ms}
+
+
 def part_error(invalid: Invalid) -> dict[str, object]:
     """The part could not be loaded or validated; it carries no rows (a half-loaded series is never shown)."""
     return {"status": "error", "code": invalid.code, "detail": invalid.detail}

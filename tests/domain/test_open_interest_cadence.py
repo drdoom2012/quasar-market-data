@@ -1,9 +1,11 @@
 import random
+from collections.abc import Callable
 
 import pytest
 
 from quasar_market_data.collector.binance_usdm_open_interest import MAX_IN_FLIGHT
 from quasar_market_data.domain.open_interest_cadence import (
+    BACKFILL_FLOOR,
     MAX_BUDGET_PER_5MIN,
     MAX_CADENCE,
     MIN_BUDGET_PER_5MIN,
@@ -28,14 +30,23 @@ FIVE_MIN = 300_000
 
 
 def test_constants() -> None:
-    assert (MIN_BUDGET_PER_5MIN, MAX_BUDGET_PER_5MIN, MAX_CADENCE) == (100, 400, 12)
-    assert steady_budget(400) == 300
+    assert (MIN_BUDGET_PER_5MIN, MAX_BUDGET_PER_5MIN, MAX_CADENCE) == (100, 700, 12)
+    assert BACKFILL_FLOOR == 25
     assert steady_budget(100) == 75
+    assert steady_budget(400) == 375
+    assert steady_budget(640) == 615
+
+
+def test_steady_is_never_below_the_a6_rule_and_leaves_a_backfill_floor_of_25() -> None:
+    for budget in range(MIN_BUDGET_PER_5MIN, MAX_BUDGET_PER_5MIN + 1):
+        assert steady_budget(budget) == budget - 25
+        assert steady_budget(budget) >= budget * 3 // 4
+        assert budget - steady_budget(budget) == 25
 
 
 def test_constants_of_the_shared_reserve() -> None:
     assert RETRY_RESERVE == 50
-    assert ROUND_IN_FLIGHT == 2
+    assert ROUND_IN_FLIGHT == 4
 
 
 def test_the_domain_in_flight_count_equals_the_collectors() -> None:
@@ -52,17 +63,36 @@ def test_the_domain_in_flight_count_equals_the_collectors() -> None:
         (432, 100, 12, None),
         (200, 400, 1, 148),
         (248, 400, 1, None),
-        (249, 400, 2, None),
-        (522, 400, 3, 174),
-        (600, 400, 3, 148),
-        (200, 200, 3, 81),
-        (522, 200, 6, 61),
-        (600, 200, 7, 62),
+        (522, 400, 2, 87),
+        (600, 400, 2, 48),
+        (200, 200, 2, 48),
+        (522, 200, 5, 43),
+        (600, 200, 5, 28),
         (200, 100, 6, 30),
-        (2_976, 400, 12, 100),
+        (3_876, 400, 12, 25),
+        (6_756, 640, 12, 25),
     ],
 )
 def test_fixed_points(symbols: int, budget: int, expected: int, share: int | None) -> None:
+    assert open_interest_cadence(symbols, budget) == expected
+    if share is not None:
+        assert backfill_share(symbols, budget) == share
+
+
+@pytest.mark.parametrize(
+    ("symbols", "budget", "expected", "share"),
+    [
+        (522, 640, 1, 66),
+        (563, 640, 1, None),
+        (564, 640, 2, None),
+        (523, 600, 1, None),
+        (524, 600, 2, None),
+        (249, 400, 1, 99),
+        (522, 400, 2, 87),
+        (200, 400, 1, 148),
+    ],
+)
+def test_cadence_fixed_points_of_a7(symbols: int, budget: int, expected: int, share: int | None) -> None:
     assert open_interest_cadence(symbols, budget) == expected
     if share is not None:
         assert backfill_share(symbols, budget) == share
@@ -74,10 +104,11 @@ def test_433_symbols_at_100_are_refused() -> None:
 
 
 def test_largest_symbol_count() -> None:
-    assert largest_symbol_count(400) == 2_976
-    assert largest_symbol_count(200) == 1_176
+    assert largest_symbol_count(640) == 6_756
+    assert largest_symbol_count(400) == 3_876
+    assert largest_symbol_count(200) == 1_476
     assert largest_symbol_count(100) == 432
-    for budget, largest in [(400, 2_976), (200, 1_176), (100, 432)]:
+    for budget, largest in [(640, 6_756), (400, 3_876), (200, 1_476), (100, 432)]:
         open_interest_cadence(largest, budget)
         with pytest.raises(CadenceError, match=str(largest)):
             open_interest_cadence(largest + 1, budget)
@@ -100,7 +131,9 @@ def test_retry_reserve_refuses_a_wrong_type(round_size: object) -> None:
         retry_reserve(untyped(round_size))
 
 
-@pytest.mark.parametrize(("round_size", "expected"), [(200, 60_000), (131, 39_600), (1, 600), (2, 600), (3, 1_200)])
+@pytest.mark.parametrize(
+    ("round_size", "expected"), [(1, 600), (5, 1_200), (131, 19_800), (200, 30_000), (522, 78_600)]
+)
 def test_pace_limit(round_size: int, expected: int) -> None:
     assert pace_limit_ms(round_size) == expected
 
@@ -131,6 +164,20 @@ def _legacy_cadence(symbols: int, budget: int) -> int:
     return MAX_CADENCE + 1
 
 
+def _a6_cadence(symbols: int, budget: int, cost: Callable[[int, int], int], floor: int = 1) -> int:
+    """The A-6 rule written out: ``steady = floor(3b / 4)``; ``MAX_CADENCE + 1`` where A-6 refused the count.
+
+    ``floor`` is a cadence the caller knows is not above the result, from the previous (smaller) symbol count of the
+    same budget: the A-6 cadence is non-decreasing in the symbol count, so the search may start there. It only saves
+    work; ``floor=1`` is the plain rule.
+    """
+    steady = budget * 3 // 4
+    for c in range(floor, MAX_CADENCE + 1):
+        if cost(symbols, c) <= steady:
+            return c
+    return MAX_CADENCE + 1
+
+
 def test_every_budget_and_symbol_count() -> None:
     """Spec section 5, properties (1) to (6), for every integer budget and every symbol count up to largest + 1."""
 
@@ -149,6 +196,7 @@ def test_every_budget_and_symbol_count() -> None:
         assert largest == MAX_CADENCE * n_at_12
         current: list[int] = []
         last_c = 1
+        a6_c = 1
         for symbols in range(1, largest + 2):
             try:
                 c = open_interest_cadence(symbols, budget)
@@ -167,7 +215,10 @@ def test_every_budget_and_symbol_count() -> None:
             assert c == 1 or cost(symbols, c - 1) > steady
             # (3) never above the legacy cadence
             assert c <= _legacy_cadence(symbols, budget)
-            # (4) the backfill keeps at least b - steady(b), at least 25; (5) round cost plus share is b
+            # (3b) never above the A-6 cadence (steady = floor(3b / 4)); A-7 only lowers c or accepts more symbols
+            a6_c = _a6_cadence(symbols, budget, cost, floor=a6_c)
+            assert c <= a6_c
+            # (4) the backfill keeps at least b - steady(b) = 25; (5) round cost plus share is b
             share = backfill_share(symbols, budget)
             assert share >= budget - steady >= 25
             assert cost(symbols, c) + share == budget
@@ -180,8 +231,8 @@ def test_every_budget_and_symbol_count() -> None:
         previous_budget = current
 
 
-@pytest.mark.parametrize("budget", [100, 101, 199, 200, 300, 399, 400])
-def test_backfill_share_is_at_least_a_quarter(budget: int) -> None:
+@pytest.mark.parametrize("budget", [100, 101, 199, 200, 300, 399, 400, 640, 700])
+def test_backfill_share_is_at_least_the_floor_of_25(budget: int) -> None:
     for symbols in range(1, largest_symbol_count(budget) + 1):
         assert backfill_share(symbols, budget) >= budget - steady_budget(budget)
     with pytest.raises(CadenceError):
@@ -189,13 +240,13 @@ def test_backfill_share_is_at_least_a_quarter(budget: int) -> None:
 
 
 @pytest.mark.parametrize(
-    ("symbols", "budget", "expected"), [(10, 400, 378), (600, 400, 148), (10, 100, 78), (600, 200, 62)]
+    ("symbols", "budget", "expected"), [(10, 400, 378), (600, 400, 48), (10, 100, 78), (600, 200, 28)]
 )
 def test_backfill_share_values(symbols: int, budget: int, expected: int) -> None:
     assert backfill_share(symbols, budget) == expected
 
 
-@pytest.mark.parametrize("budget", [99, 401, 0, -1])
+@pytest.mark.parametrize("budget", [99, 701, 0, -1])
 def test_budget_out_of_range(budget: int) -> None:
     with pytest.raises(ValueError):
         steady_budget(budget)

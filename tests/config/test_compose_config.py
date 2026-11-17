@@ -37,21 +37,18 @@ def test_compose_file_is_a_valid_settings_file() -> None:
     assert settings.database_path == Path("/app/data/quasar.db")
 
 
-def test_shipped_open_interest_list() -> None:
-    """ADR-0003 A-6 D-3: both files list the same 200 symbols, so the cadence is c = 1 at the shipped budget."""
+def test_shipped_open_interest_covers_every_venue_symbol() -> None:
+    """ADR-0003 A-7: both files say ``symbols = "all"`` at budget 640, so every venue symbol is asked with c = 1."""
     parsed = {}
     for path in (MAIN, COMPOSE):
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
-        listed = raw["open_interest"]["symbols"]
-        assert isinstance(listed, list)
-        assert len(listed) == 200
-        assert listed == sorted(listed)
-        assert len(set(listed)) == 200
+        assert raw["open_interest"]["symbols"] == "all"
         settings = parse_settings(path.read_text(encoding="utf-8"), base_dir=path.parent)
         assert settings.open_interest is not None
-        assert set(listed) <= set(settings.venues[0].symbols)
-        assert settings.open_interest.symbols == tuple(listed)
-        assert open_interest_cadence(len(listed), settings.open_interest.budget_per_5min) == 1
-        assert settings.open_interest.budget_per_5min == 400
-        parsed[path.name] = listed
+        venue_symbols = tuple(settings.venues[0].symbols)
+        assert settings.open_interest.symbols == venue_symbols
+        assert len(settings.open_interest.symbols) == 522
+        assert settings.open_interest.budget_per_5min == 640
+        assert open_interest_cadence(522, settings.open_interest.budget_per_5min) == 1
+        parsed[path.name] = venue_symbols
     assert parsed["quasar.toml"] == parsed["quasar.compose.toml"]

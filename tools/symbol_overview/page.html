@@ -106,7 +106,7 @@
   .names a { color: var(--link); text-decoration: none; font-weight: 500; }
   .names a:hover { text-decoration: underline; }
   .names a.lvl-warn { color: var(--warn); } .names a.lvl-bad { color: var(--bad); }
-  .s-ok { color: var(--ok); } .s-behind, .s-holes, .s-unverified, .s-partly_verified { color: var(--warn); } .s-stale, .s-conflict, .s-unknown, .s-quiet { color: var(--bad); } .s-no_data { color: var(--none); } .s-not_collected { color: var(--muted); }
+  .s-ok { color: var(--ok); } .s-behind, .s-frozen, .s-holes, .s-unverified, .s-partly_verified { color: var(--warn); } .s-stale, .s-conflict, .s-unknown, .s-quiet { color: var(--bad); } .s-no_data { color: var(--none); } .s-not_collected { color: var(--muted); }
 
   @media (max-width: 900px) {
     .tiles { grid-template-columns: repeat(2, 1fr); }
@@ -267,7 +267,7 @@ const TEXT = {
   apiNotReady: "The API is not usable: ",
   never: "nothing yet",
   age: (s) => `state from the API, fetched ${s} s ago`,
-  states: { no_data: "no data", unknown: "cannot judge", stale: "stale", conflict: "conflict", holes: "holes", behind: "behind", ok: "ok",
+  states: { no_data: "no data", unknown: "cannot judge", stale: "stale", conflict: "conflict", holes: "holes", behind: "behind", frozen: "frozen", ok: "ok",
     quiet: "quiet", unverified: "not verified", partly_verified: "partly verified", not_collected: "not collected", unrecognised: "unrecognised" },
   title: "Market Data Overview",
   subtitle: "State and quality of collection for all tracked symbols.",
@@ -298,6 +298,7 @@ const TEXT = {
     due: (r) => `behind by ${slots(r.slots)}`,
     unrecoverable: (r, b) => `${slots(r.slots)} inside the stored history have no row and are older than the retrieval horizon (${days(b.retrieval_horizon_ms)} days), so they can no longer be fetched`,
     not_collected: () => "not an open interest symbol of the API's configuration, so it is not collected",
+    frozen: (r, b) => `not collected any more; stored history ends at ${fmt(b.newest_time_ms)}, ${agoText(b.as_of_ms - b.newest_time_ms)} ago`,
   },
   fundingReasons: {
     no_data: () => "no funding settlement and no verified span stored (the API cannot tell whether some should have been)",
@@ -341,14 +342,21 @@ const TEXT = {
 const plural = (n, one, many) => (n === 1 ? one : many);
 const slots = (n) => `${n} ${plural(n, "slot", "slots")}`;
 const days = (ms) => Math.round(ms / 86400000);
+// An age as text, in the largest whole unit: "5 minutes", "2 hours", "3 days"; under a minute (or a clock that is behind) "less than a minute".
+function agoText(ms) {
+  const units = [[86400000, "day", "days"], [3600000, "hour", "hours"], [60000, "minute", "minutes"]];
+  for (const [size, one, many] of units) if (ms >= size) { const n = Math.floor(ms / size); return `${n} ${plural(n, one, many)}`; }
+  return "less than a minute";
+}
 const hours = (ms) => (ms == null ? "the API's threshold" : `${Math.round(ms / 360000) / 10} h`);
 const ORDER = ["no_data", "unknown", "stale", "conflict", "holes", "behind", "ok"];
 // The states of the funding part (design 4.3) and the one rank over all three parts: the worst state of any part decides the order of the list.
 const FUNDING_ORDER = ["no_data", "unknown", "conflict", "quiet", "behind", "unverified", "partly_verified", "ok"];
+// `frozen` (ADR-0003 A-7: open interest of a series that is no longer collected) ranks after `behind` and before `unverified`.
 // `not_collected` (ADR-0003 A-6: open interest of a symbol the API does not collect) ranks after `ok`: it never outranks a real state and is not a problem.
-const RANK_ORDER = ["no_data", "unknown", "stale", "conflict", "quiet", "holes", "behind", "unverified", "partly_verified", "ok", "not_collected"];
-// The states of the open interest part: the candle ones plus `not_collected`.
-const OI_ORDER = [...ORDER, "not_collected"];
+const RANK_ORDER = ["no_data", "unknown", "stale", "conflict", "quiet", "holes", "behind", "frozen", "unverified", "partly_verified", "ok", "not_collected"];
+// The states of the open interest part: the candle ones plus `frozen` (before `ok`) and `not_collected`.
+const OI_ORDER = [...ORDER.slice(0, -1), "frozen", "ok", "not_collected"];
 // The states that are not problems.
 function fine(state) { return state === "ok" || state === "not_collected"; }
 const POLL_MS = 60000, OLD_AFTER_S = 180;
@@ -402,7 +410,7 @@ function worstState(s, status, fstatus = "absent") {
   return RANK_ORDER[worstRank(s, status, fstatus)] || "unrecognised";
 }
 // How loud a state is: "ok", "warn", "bad". `no_data` is "bad" here: a symbol with nothing downloaded is not a quiet one.
-const LEVELS = { ok: "ok", behind: "warn", holes: "warn", unverified: "warn", partly_verified: "warn", not_collected: "ok" };
+const LEVELS = { ok: "ok", behind: "warn", holes: "warn", unverified: "warn", partly_verified: "warn", frozen: "warn", not_collected: "ok" };
 function levelOf(state) { return Object.hasOwn(LEVELS, state) ? LEVELS[state] : "bad"; }
 // The headline over the whole page. Green only when there are symbols, none is a problem and the refresh finished;
 // anything else is never green (nothing says it is fine).

@@ -60,12 +60,12 @@ def test_a_disabled_table_is_parsed_and_still_validated() -> None:
     assert fails(text(table(enabled="false", budget_per_5min="99"))).key == "open_interest.budget_per_5min"
 
 
-@pytest.mark.parametrize("value", ["99", "401", "0", "-1", "250.0", '"400"', "true"])
+@pytest.mark.parametrize("value", ["99", "701", "0", "-1", "250.0", '"400"', "true"])
 def test_budget_per_5min_outside_the_contract_is_rejected_by_key(value: str) -> None:
     assert fails(text(table(budget_per_5min=value))).key == "open_interest.budget_per_5min"
 
 
-@pytest.mark.parametrize("value", ["100", "400", "250"])
+@pytest.mark.parametrize("value", ["100", "400", "250", "640", "700"])
 def test_budget_per_5min_inside_the_contract_is_accepted(value: str) -> None:
     settings = parse_settings(text(table(budget_per_5min=value)), base_dir=BASE)
     assert settings.open_interest is not None and settings.open_interest.budget_per_5min == int(value)
@@ -130,7 +130,7 @@ def symbols(count: int) -> tuple[str, ...]:
 
 
 @pytest.mark.parametrize(
-    ("count", "budget", "accepted"), [(432, 100, True), (433, 100, False), (2976, 400, True), (2977, 400, False)]
+    ("count", "budget", "accepted"), [(432, 100, True), (433, 100, False), (3876, 400, True), (3877, 400, False)]
 )
 def test_the_cadence_limit_is_checked_and_names_the_computed_values(count: int, budget: int, accepted: bool) -> None:
     config = text(table(budget_per_5min=str(budget)), symbols(count))
@@ -140,6 +140,7 @@ def test_the_cadence_limit_is_checked_and_names_the_computed_values(count: int, 
     error = fails(config)
     assert error.key == "open_interest.budget_per_5min"
     assert str(count) in error.problem and "largest accepted symbol count" in error.problem
+    assert str({100: 432, 400: 3876}[budget]) in error.problem
 
 
 @pytest.mark.parametrize(
@@ -151,8 +152,8 @@ def test_the_cadence_limit_is_checked_and_names_the_computed_values(count: int, 
         (150, 400, 1),
         (150, 200, 2),
         (150, 100, 5),
-        (600, 400, 3),
-        (600, 200, 7),
+        (600, 400, 2),
+        (600, 200, 5),
     ],
 )
 def test_the_collector_derives_the_adr_cadence_from_the_parsed_file(count: int, budget: int, cadence: int) -> None:
@@ -164,13 +165,24 @@ def test_the_collector_derives_the_adr_cadence_from_the_parsed_file(count: int, 
     assert open_interest_cadence(symbol_count, settings.open_interest.budget_per_5min) == cadence
 
 
+@pytest.mark.parametrize(
+    ("count", "budget", "cadence"), [(522, 640, 1), (563, 640, 1), (564, 640, 2), (523, 600, 1), (524, 600, 2)]
+)
+def test_cadence_follows_the_symbol_count_at_the_shipped_budget(count: int, budget: int, cadence: int) -> None:
+    """ADR-0003 A-7: steady(b) = b - 25; c = 1 while S + 52 <= steady, so 563 symbols at 640 and 523 at 600."""
+    settings = parse_settings(text(table(budget_per_5min=str(budget)), symbols(count)), base_dir=BASE)
+    assert settings.open_interest is not None
+    assert open_interest_cadence(len(settings.venues[0].symbols), settings.open_interest.budget_per_5min) == cadence
+
+
 @pytest.mark.parametrize("name", ["quasar.toml", "quasar.compose.toml"])
 def test_the_shipped_files_switch_open_interest_on(name: str) -> None:
     path = REPO / "config" / name
     parsed = parse_settings(path.read_text(encoding="utf-8"), base_dir=path.parent)
-    listed = tomllib.loads(path.read_text(encoding="utf-8"))["open_interest"]["symbols"]
-    # tuple(listed), not sorted: the shipped file itself is sorted (an unsorted file would be sorted on parsing silently)
-    assert parsed.open_interest == OpenInterestSettings(True, "5m", 15_000, 200_000, 400, 7, tuple(listed))
+    assert tomllib.loads(path.read_text(encoding="utf-8"))["open_interest"]["symbols"] == "all"
+    assert parsed.open_interest == OpenInterestSettings(
+        True, "5m", 15_000, 200_000, 640, 7, tuple(parsed.venues[0].symbols)
+    )
 
 
 def test_symbols_all_resolves_to_the_venue_symbols() -> None:
@@ -224,11 +236,11 @@ def test_symbols_checked_when_disabled() -> None:
 
 
 def test_the_cadence_limit_uses_the_listed_count() -> None:
-    venue = symbols(3000)
+    venue = symbols(3900)
     listed = ", ".join(f'"{symbol}"' for symbol in venue[:200])
     accepted = parse_settings(text(table(symbols=f"[{listed}]"), venue), base_dir=BASE)
     assert accepted.open_interest is not None and len(accepted.open_interest.symbols) == 200
 
     error = fails(text(table(symbols='"all"'), venue))
     assert error.key == "open_interest.budget_per_5min"
-    assert "3000" in error.problem and "2976" in error.problem
+    assert "3900" in error.problem and "3876" in error.problem

@@ -29,8 +29,9 @@ from tools.symbol_overview.model import (
 from tools.symbol_overview.window import build_open_interest_strip, build_strip, open_interest_window
 
 STATE_ORDER: Final = ("no_data", "unknown", "stale", "conflict", "holes", "behind", "ok")
-# The open interest summary's keys (ADR-0003 A-6): the candle states plus `not_collected`, which is not a problem.
-OI_STATE_ORDER: Final = (*STATE_ORDER, "not_collected")
+# The open interest summary's keys: the candle states plus `frozen` (ADR-0003 A-7: no longer collected, history still
+# stored) before `ok`, and `not_collected` (ADR-0003 A-6), which is not a problem, last.
+OI_STATE_ORDER: Final = (*STATE_ORDER[:-1], "frozen", "ok", "not_collected")
 _REASON_STATE: Final = {
     "no_data": "no_data",
     "invalid": "unknown",
@@ -272,11 +273,29 @@ def judge_open_interest(instrument: InstrumentRow, outcome: OiCoverage | Invalid
 
 
 def judge_open_interest_not_collected() -> OiReport:
-    """A symbol the API lists with ``open_interest_period: null`` (ADR-0003 A-6): not collected, never asked.
+    """A symbol the API lists with ``open_interest_period: null`` and no stored row (ADR-0003 A-6, A-7): not collected.
 
-    It is not a problem and has no numbers; its one reason says why.
+    The API answered ``404 unknown_series``. It is not a problem and has no numbers; its one reason says why.
     """
     return _oi_report("not_collected", (Reason("not_collected", 0, 0),))
+
+
+def judge_open_interest_frozen(coverage: OiCoverage) -> OiReport:
+    """A symbol the API lists with ``open_interest_period: null`` that still has stored rows (ADR-0003 A-7).
+
+    Its series is no longer collected, so what is stored is old by design: ``frozen``, not ``stale``. The coverage
+    answer is used only for the newest stored row and the API clock; the runs are not judged and there is no strip.
+    """
+    return OiReport(
+        state="frozen",
+        reasons=(Reason("frozen", 0, 0),),
+        oldest_time_ms=None,
+        newest_time_ms=coverage.newest_time_ms,
+        as_of_ms=coverage.as_of_ms,
+        retrieval_horizon_ms=None,
+        strip=None,
+        present_slots=None,
+    )
 
 
 def open_interest_summary(reports: Sequence[OiReport]) -> dict[str, int]:

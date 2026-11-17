@@ -5,7 +5,7 @@
   schema (P-11) is contract section 6.5 of `docs/contracts/api-v1.md`, approved by the user on 2026-11-03 and implemented by OI-5. Amendment A-1 (2026-11-02, approved by
   the user): the 100-row transaction criterion of P-9 is checked from production measurements after OI-4, not by
   a benchmark in OI-2 (see the revision history). Amendment A-2 (2026-11-03, approved by the user with contract section 6.6): a per-run gap listing for open interest and the split
-  of the OI-6 slice (see the revision history). Amendment A-4 (2026-11-04, by the user's explicit instruction): the retrieval horizon `H` is the new configuration key `backfill_days` (1 to 30, a larger value stops the process at start), no longer the constant 29 days (see the revision history). Amendment A-3 (2026-11-03 approved, 2026-11-04 applied, ADR-0004 O-6): the open interest task shares the Collector's `ExtensionPause` with funding, so a `429` or `418` seen by either dataset stops both. Amendment A-5 (2026-11-14, approved by the user with ADR-0005): one stamp per transaction taken by the writer, a single-row confirmation after each commit (P-9), schema version 4 (see the revision history). Amendment A-6 (2026-11-16, approved by the user; request `docs/requests/2026-11-16-quasar-fresh-open-interest.md`): the per-symbol retry reserve becomes one shared reserve of at most `R = 50` retries per round (P-10), the new required key `[open_interest].symbols` (`"all"` or a list) fixes the open interest symbols (P-13), `/health/ingest` gains the additive `collected` object and `/v1/instruments` the additive field `open_interest_period` (P-11), and the backfill gate counts a slow previous round in full (P-10); design `docs/superpowers/specs/2026-11-16-adr-0003-a6-fresh-open-interest-design.md`; no schema change (see the revision history). OI-6a (the endpoint, contract section 6.6) and OI-6b (the overview page) are implemented on one branch at the user's request (one pull request, not two); the OI-6b gate of P-16 (the benchmark numbers read and approved by the user) is recorded in the OI-6 design, section 14: the numbers are measured, the user's reading of them is pending.
+  of the OI-6 slice (see the revision history). Amendment A-4 (2026-11-04, by the user's explicit instruction): the retrieval horizon `H` is the new configuration key `backfill_days` (1 to 30, a larger value stops the process at start), no longer the constant 29 days (see the revision history). Amendment A-3 (2026-11-03 approved, 2026-11-04 applied, ADR-0004 O-6): the open interest task shares the Collector's `ExtensionPause` with funding, so a `429` or `418` seen by either dataset stops both. Amendment A-5 (2026-11-14, approved by the user with ADR-0005): one stamp per transaction taken by the writer, a single-row confirmation after each commit (P-9), schema version 4 (see the revision history). Amendment A-6 (2026-11-16, approved by the user; request `docs/requests/2026-11-16-quasar-fresh-open-interest.md`): the per-symbol retry reserve becomes one shared reserve of at most `R = 50` retries per round (P-10), the new required key `[open_interest].symbols` (`"all"` or a list) fixes the open interest symbols (P-13), `/health/ingest` gains the additive `collected` object and `/v1/instruments` the additive field `open_interest_period` (P-11), and the backfill gate counts a slow previous round in full (P-10); design `docs/superpowers/specs/2026-11-16-adr-0003-a6-fresh-open-interest-design.md`; no schema change (see the revision history). Amendment A-7 (2026-11-17, approved by the user, who also asked for the overview state `frozen`): open interest is collected for every configured symbol at `c = 1`; `steady(b)` becomes `b - 25`, the budget range `100` to `700` (shipped files 640, 64 % of the documented 1 000), four requests in flight, the shipped files set `symbols = "all"` (P-10, P-13; design `docs/superpowers/specs/2026-11-17-adr-0003-a7-all-symbols-design.md`; no schema change, see the revision history). OI-6a (the endpoint, contract section 6.6) and OI-6b (the overview page) are implemented on one branch at the user's request (one pull request, not two); the OI-6b gate of P-16 (the benchmark numbers read and approved by the user) is recorded in the OI-6 design, section 14: the numbers are measured, the user's reading of them is pending.
 - **Date:** 2026-11-02
 - **Scope:** collecting, storing and serving Binance USDT-M open interest history at a 5m period for the
   configured symbols. It is the first extension dataset (`docs/architecture.md` §7); funding, liquidations and
@@ -232,7 +232,7 @@ isolation are kept apart.
 | CCXT client | Open interest uses **its own** `binanceusdm` client instance (own `load_markets`, own throttle queue). | CCXT throttles per client instance; a shared client would put open interest calls in the same queue as klines [C `binance_usdm.py` creates one client per source]. |
 | Request limiter | Open interest never acquires the candle `RateLimiter`; it has its own budget (P-10). | The candle limiter is one FIFO lock for all symbols [C `rate_limiter.py`]; waiting in it would delay klines. |
 | Server time | Open interest takes its own `fapiPublicGetTime` observations through its own client and never calls the candle loop's `SharedServerTime`. At most one per open interest round, plus at most one per backfill slice. | `SharedServerTime` serialises refreshes behind a lock [C `shared_server_time.py`]. `/fapi/v1/time` costs weight 1 [D, not re-read here] in the IP weight budget shared with klines; ≤ 2 per 5 minutes is negligible but is counted (P-10). |
-| Concurrency | At most **2** open interest requests in flight (candles: `max_concurrency`, 4 today). | Bounds sockets and event-loop work. |
+| Concurrency | At most **4** open interest requests in flight (A-7; 2 before; candles: `max_concurrency`, 4 today). | Bounds sockets and event-loop work. |
 | Database writes | Its own writer connection on its own single worker thread, separate from `AsyncCandleWriter` [C `async_candle_writer.py`], under the contention rules below. The candle writer keeps its settings (`busy_timeout` 5 000 ms [C `storage/connection.py`]). | SQLite has one writer lock. Two writer connections in one process stay under the single-logical-writer rule (architecture §4.1: the Collector process is the writer). |
 | Database reads | Restart reconcile and hole reads for open interest run on the open interest thread, bounded to the retrieval horizon (≤ 8 352 slots per series), never on the candle writer's thread. | WAL readers do not block the writer; the cost stays off the candle path. |
 | Time window | The open interest round wakes at `B + 200 s` (P-10); the candle round wakes at `B + 15 s`. The candle round's work therefore never overlaps an open interest round by schedule. The candle backfill (idle window) can overlap; it is already lower priority. | Temporal separation instead of a priority scheduler (no new abstraction). |
@@ -281,30 +281,35 @@ window, no usage header [P].
 
 **Budget.** The open interest limiter is a sliding-window counter of request **starts** over the last 300 s,
 with a ceiling of `b = budget_per_5min` from the configuration (P-13) [P]. The same limiter covers open interest's
-`/fapi/v1/time` calls. Allowed values: **`100 ≤ b ≤ 400`** (400 is 40 % of the documented 1 000). Any other
-value is a config error at start. (The floor of 100 was proposed when the configuration had 10 symbols: it kept them
-at `c = 1` and the backfill share at 25 or more per 5 min. After A-6, `b = 100` keeps up to 36 symbols at `c = 1`; the
-shipped files list 200 at `b = 400`.)
+`/fapi/v1/time` calls. Allowed values: **`100 ≤ b ≤ 700`** (*amended by A-7, 2026-11-17; 400 before, 40 % of the
+documented 1 000; 700 is 70 %*). Any other value is a config error at start. The shipped files set **`b = 640`**
+(64 %, 36 % left). (The floor of 100 was proposed when the configuration had 10 symbols: it kept them at `c = 1` and
+the backfill share at 25 or more per 5 min. After A-6, `b = 100` kept up to 36 symbols at `c = 1`, and still does
+after A-7. The shipped files list every venue symbol, 522, at `b = 640`.)
 
 **Cadence `c`: each symbol is asked every `c` periods, not every period** [P]. Stored data stays at 5m granularity:
 one request returns every 5m row of its range, and the range is far below the 500-row limit (below). `c` is not
 configured; it is derived from the number of open interest symbols `S` (P-13: `len(symbols)`, or the venue's count for
 `"all"`) **and the configured budget `b`** by one pure domain function, so the Collector and the API (which reads the
 same config file, P-7) get the same value. *Amended by A-6 (2026-11-16): the retry reserve is shared by the round, no
-longer one per symbol.*
+longer one per symbol. Amended by A-7 (2026-11-17): `steady(b)` is `b − 25`, no longer `floor(3b / 4)`.*
 
-`steady(b) = floor(3b / 4)`;
+`steady(b) = b − 25`;
 `n = ceil(S / c)`, `reserve(n) = min(R, n)` with `R = 50`, `round_cost(S, c) = n + reserve(n) + 2`;
 `c(S, b)` = the smallest integer `c ≥ 1` with `round_cost(S, c) ≤ steady(b)`.
 
-That keeps rounds plus retry reserve plus time within three quarters of the budget and leaves **at least
-`b − steady(b)`** (≥ 25) per 5 min for the backfill. Symbols are assigned to rounds deterministically: sort the
+That keeps rounds plus retry reserve plus time within the budget less the backfill floor, and leaves **at least
+`b − steady(b) = 25`** per 5 min for the backfill, the same floor as before A-7 (`b − floor(3b / 4)` was at least 25
+for `b ≥ 100`). Symbols are assigned to rounds deterministically: sort the
 open interest symbols, symbol at index `i` is asked in the round of boundary `B` iff `(B / 5 min) mod c == i mod c`.
 Every round asks `ceil(S / c)` or `floor(S / c)` symbols.
 
 - **Never worse than before A-6.** `n + min(50, n) + 2 ≤ 2n + 2`, so for every `(S, b)` the new `c` is at most the one
   of the rule `2 × ceil(S / c) + 2 ≤ steady(b)` (one reserved retry per symbol), every configuration accepted before
   stays accepted, and `c` changes only where `n > 50`.
+- **Never worse than before A-7.** `b − 25 ≥ floor(3b / 4)` for every `b ≥ 100`, so for every `(S, b)` the A-7 `c` is at
+  most the A-6 `c`, and every configuration accepted by A-6 stays accepted. A-7 lowers `c` or accepts more symbols
+  and never raises `c`. A test compares every `(S, b)` with the A-6 rule as an oracle (INV-152).
 - **Round rule.** A symbol whose request fails gets its one retry (same `RETRY_DELAY_MS`, same deadline rule) only if
   it obtains a **retry ticket** from the round; the round hands out at most `reserve(n)` tickets. Otherwise it is not
   retried, its outcome is `retry_reserve_exhausted`, and it waits for its next request (`c` periods later; with
@@ -322,7 +327,7 @@ Every round asks `ceil(S / c)` or `floor(S / c)` symbols.
   keep deriving the same `c` from the same file. Retries follow request errors only, which are rare in an ideal run;
   under a broad outage 50 retries in 5 minutes do not help, and the overlap fetches the rows again. In a partial
   outage the reserve favours symbols early in sorted order; that is accepted.
-- **Backfill.** The share is `b − round_cost(S, c)`, at least `b − steady(b)` (≥ 25) in every accepted case. The
+- **Backfill.** The share is `b − round_cost(S, c)`, at least `b − steady(b) = 25` in every accepted case. The
   backfill gate leaves `reserve(n) + 2` headroom for the next round instead of `n + 2`.
 
 Allocation inside `b` per 5 min:
@@ -332,7 +337,7 @@ Allocation inside `b` per 5 min:
 | Rounds | ≤ `ceil(S / c)` | one request per symbol of this round |
 | Retry reserve | ≤ `min(50, ceil(S / c))` | at most one retry per symbol, only after an error, from the shared reserve of the round |
 | Time | ≤ 2 | server time |
-| Backfill | `b − round_cost(S, c)`, ≥ `b − steady(b)` | P-12 catch-up |
+| Backfill | `b − round_cost(S, c)`, ≥ `b − steady(b) = 25` | P-12 catch-up |
 
 `c` is capped at **12** (one request per symbol per hour). The Collector refuses to start (config error, fail
 closed) when `c(S, b) > 12`. The largest accepted `S` is therefore `12 × (steady(b) − 52)` when `steady(b) ≥ 102`
@@ -340,25 +345,30 @@ closed) when `c(S, b) > 12`. The largest accepted `S` is therefore `12 × (stead
 
 | `b` | `steady(b)` | Max `S` | `c = 1` up to `S` | `S = 10` | `S = 200` | `S = 522` | `S = 600` |
 |---|---|---|---|---|---|---|---|
-| 400 (default) | 300 | 2 976 | 248 | `c = 1`, backfill 378 | `c = 1`, backfill 148 | `c = 3`, backfill 174 | `c = 3`, backfill 148 |
-| 200 | 150 | 1 176 | 98 | `c = 1`, backfill 178 | `c = 3`, backfill 81 | `c = 6`, backfill 61 | `c = 7`, backfill 62 |
+| 700 (maximum) | 675 | 7 476 | 623 | `c = 1`, backfill 678 | `c = 1`, backfill 448 | `c = 1`, backfill 126 | `c = 1`, backfill 48 |
+| **640 (shipped)** | 615 | 6 756 | **563** | `c = 1`, backfill 618 | `c = 1`, backfill 388 | **`c = 1`, backfill 66** | `c = 2`, backfill 288 |
+| 600 | 575 | 6 276 | 523 | `c = 1`, backfill 578 | `c = 1`, backfill 348 | `c = 1`, backfill 26 | `c = 2`, backfill 248 |
+| 400 (default before A-7) | 375 | 3 876 | 323 | `c = 1`, backfill 378 | `c = 1`, backfill 148 | `c = 2`, backfill 87 | `c = 2`, backfill 48 |
+| 200 | 175 | 1 476 | 123 | `c = 1`, backfill 178 | `c = 2`, backfill 48 | `c = 5`, backfill 43 | `c = 5`, backfill 28 |
 | 100 (minimum) | 75 | 432 | 36 | `c = 1`, backfill 78 | `c = 6`, backfill 30 | refused | refused |
 
-(Before A-6 the largest `S` was 1 788 at 400, 888 at 200 and 432 at 100, and `c = 1` reached `S = 149` at 400. Checked
-by two independent throwaway scripts over `S = 1..3999`; the tests re-derive the table.)
+(Before A-7 the largest `S` was 2 976 at 400, 1 176 at 200 and 432 at 100, and `c = 1` reached `S = 248` at 400, 98 at
+200 and 36 at 100; before A-6 the largest `S` was 1 788 at 400 and 888 at 200. `S = 522` gave `c = 3` at 400, `c = 6`
+at 200 and, before A-6, `c = 4` at 400. Recomputed from the formulas for A-7; the tests re-derive the table.)
 
-Planned latency at `b = 400` (definition and limits under **Timing**; `p` is the symbol's position in its round,
-`p ≈ n / 4.2` s at worst in an ideal run):
+Planned latency at `b = 640` (definition and limits under **Timing**; `p` is the symbol's position in its round, with
+four requests in flight `p ≈ ceil(n / 4) × 0.48 s`, about `n / 8.3` s, in an ideal run, *estimated*, A-7):
 
 | `S` | `c` | Rounds + retries + time | Backfill share | Planned, publication ≤ 200 s | Planned, later publication |
 |---|---|---|---|---|---|
-| 10 | 1 | 22 | 378 | 200 s + `p` | 500 s + `p` |
-| 200 (the shipped subset, D-3) | 1 | 252 | 148 | 200 s + `p` | 500 s + `p` |
-| 248 (largest at `c = 1`) | 1 | 300 | 100 | 200 s + `p` | 500 s + `p` |
-| 300 | 2 | 202 | 198 | 500 s + `p` (8 min) | 800 s + `p` (13 min) |
-| 600 | 3 | 252 | 148 | 800 s + `p` (13 min) | 1 100 s + `p` (18 min) |
+| 10 | 1 | 22 | 618 | 200 s + `p` | 500 s + `p` |
+| 200 | 1 | 252 | 388 | 200 s + `p` | 500 s + `p` |
+| 522 (the shipped files, every venue symbol, A-7) | 1 | 574 | 66 | 200 s + `p` (`p ≈ 63 s`) | 500 s + `p` |
+| 563 (largest at `c = 1`) | 1 | 615 | 25 | 200 s + `p` | 500 s + `p` |
+| 600 | 2 | 352 | 288 | 500 s + `p` (8 min) | 800 s + `p` (13 min) |
 
-(For `S = 300`, `c = 1` needs `300 + 50 + 2 = 352 > 300`, so `c = 2`.)
+(For `S = 564`, `c = 1` needs `564 + 50 + 2 = 616 > 615`, so `c = 2`. At `b = 400` the same `S = 522` needs
+`c = 2`, round cost 313, backfill 87.)
 
 **Range per request.** The request for boundary `B` asks for `[B − 2c × 5 min, B]`, i.e. `2c + 1` period ends
 (3 for `c = 1`, 11 for `c = 5`, 25 at most). It covers the `c` periods since the symbol's previous request plus
@@ -368,9 +378,11 @@ constraint.
 
 **Other consumers of the same IP.** A local limiter cannot see them. Therefore [P]:
 
-1. The 60 % headroom is reserved for anything else on the IP. This is an **operational requirement**, written into
-   the README for both deployments: nothing else on that IP may call `/futures/data/*` more than 600 times per
-   5 minutes (in practice: no second Collector with open interest enabled, and the operator knows what else runs).
+1. The headroom is reserved for anything else on the IP: 60 % until A-6, **36 % from A-7** (`b = 640` of the
+   documented 1 000). This is an **operational requirement**, written into the README for both deployments: nothing
+   else on that IP may call `/futures/data/*` more than **360** times per 5 minutes (600 before A-7; in practice: no
+   second Collector with open interest enabled, and the operator knows what else runs). The user stated on
+   2026-11-17 that nothing else calls it.
 2. Binance's answer is the authority. A `429` from the open interest endpoint stops **all** open interest requests
    (rounds and backfill) for `max(Retry-After, 300 s)`; repeated `429` doubles the pause up to 1 h. A `418` stops
    open interest for the rest of the process run (until restart) and logs an error. Candle collection is not paused
@@ -408,7 +420,8 @@ the backfill. Revision 2 removes the dependence on "absent yet" retries:
   outside it), the request succeeds on the first attempt, is not paused by a `429`, and its rows are written without
   yielding. `p` is the position of the symbol in its round: the time from the round's wake to the stored row of that
   symbol. It is bounded by the round deadline (285 s after the wake); in an ideal run it is about `n / 4.2` s at worst
-  (measured rate, see "R1 latency" below). The definition replaces "request and write time are ignored".
+  with two requests in flight (the slowest rate measured in A-6, see "R1 latency" below) and about `n / 8.3` s with
+  four (`ceil(n / 4) × 0.48 s`, 62.88 s at `n = 522`; A-7, *estimated*, not measured). The definition replaces "request and write time are ignored".
   - publication within `round_offset_ms` (200 s; all 18 observed rows [M E-5]): the row's period end can fall just
     after the symbol's request, so it waits for the next one: `(c − 1) × 5 min + 200 s + p`;
   - publication later than that but before the symbol's next request: `c × 5 min + 200 s + p`;
@@ -423,9 +436,9 @@ the backfill. Revision 2 removes the dependence on "absent yet" retries:
 - **`expected_after_ms`** for coverage (P-7) is the planned latency for a late publication without `p`,
   `c × 5 min + round_offset_ms` [P] (500 s for `c = 1`, 1 700 s for `c = 5`); the contract field is unchanged
   (A-6). It is an expectation used to tell `not_yet_expected` from `due`, not a promise. `lag_threshold_ms` absorbs
-  `p` **only while `p ≤ lag_threshold_ms`** (60 000 in both shipped files). At `S = 248`, `p ≈ 59 s` sits on that
-  edge, so a late-published row would briefly count as `stale` in health; this is a second reason to keep `S` well
-  below 248.
+  `p` **only while `p ≤ lag_threshold_ms`** (60 000 in both shipped files). With two slots `p ≈ 59 s` at `S = 248`
+  sat on that edge; with four slots (A-7) it is `p ≈ 63 s` at `S = 522` (model), just above it, so a late-published
+  row read after `e + 560 s` briefly counts as `stale` in health (see "Health side effect" under "R1 latency").
 - **Pace rule (A-6, decision D-7).** The backfill gate leaves out the previous round's starts when that round
   **began** on schedule (`_previous_round_if_on_schedule` checks the first start of the span with a 5 s tolerance).
   If that round's starts were spread out, for example by timeouts, and the following idle window filled the backfill
@@ -433,15 +446,46 @@ the backfill. Revision 2 removes the dependence on "absent yet" retries:
   round copies the previous round's slow pace on a healthy network, and the next round copies ours in turn, for as
   long as the catch-up keeps the backfill saturated. A-6 therefore counts the previous round in full also when its
   span (`_last_round_span`, from the round's start to its end) exceeds the **pace limit**
-  `pace_limit_ms(n) = ceil(n / MAX_IN_FLIGHT) × 600 ms` (`MAX_IN_FLIGHT = 2`): 60 s at `n = 200`, 39.6 s at
-  `n = 131`, against the measured maximum of 30.8 s. This extends the existing exception for a late previous round to
+  `pace_limit_ms(n) = ceil(n / MAX_IN_FLIGHT) × 600 ms` (`MAX_IN_FLIGHT = 2` in A-6, **4 since A-7**): 60 s at
+  `n = 200` with two slots and 30 s with four, 78.6 s at `n = 522` with four, against the measured maximum of 30.8 s
+  (A-6, `n ≈ 131`, two slots). This extends the existing exception for a late previous round to
   a slow one. After a late or slow round the next idle window starts no page (a slow round of 207 starts plus
-  `round_cost` 252 exceeds 400, so the gate cannot keep `round_cost` free; the next round competes only with the
+  `round_cost` 252 exceeds 400 (A-6 figures), so the gate cannot keep `round_cost` free; the next round competes only with the
   previous round's own starts, which began 300 s earlier); the allocation above
-  (`b − round_cost(S, c)` ≥ `b − steady(b)`) is unchanged and is delivered after every on-schedule, on-pace round, as
+  (`b − round_cost(S, c)` ≥ `b − steady(b)` = 25) is unchanged and is delivered after every on-schedule, on-pace round, as
   it is today after every on-schedule round.
+- **Echo of a late or slow round at the shipped configuration (A-7, *simulated*, not measured).** The pace rule
+  keeps the backfill from carrying a slow pace forward; it cannot keep the round from carrying its own. At
+  `S = 522`, `b = 640` one round is 523 starts (the server time and 522 symbols) of the 640-start window, so the next
+  round can make only `640 − 523 = 117` starts before its starts wait in the limiter for the previous round's starts
+  to expire, one by one. (A-6: 201 of 400, a lead of 199, so a round never waited for its predecessor.) The backfill
+  gate starts no page in those windows and that does not help: the round waits for its predecessor's own starts.
+  After a round that ended late, each following round therefore ends late too, about 13.92 s (`29 × 0.48 s`) earlier
+  than the one before, until one ends on pace again: **three to four rounds, 15 to 20 minutes**. *Simulated (fake
+  clock)*: the real task and budget, 0.48 s per request, a healthy network after the event; an on-time round ends
+  62.88 s after its wake:
 
-**R1 latency at the shipped subset (A-6).** Scope: `S = 200`, `b = 400`, so `c = 1`, `n = 200`, `reserve = 50`,
+  | Event | The following rounds end after their wake | Back to 62.88 s |
+  |---|---|---|
+  | Round woken 200 s late | 248.96, 235.04, 221.12, 207.2 s, all `pace=slow` | the 5th round after |
+  | Process start 150 s after the wake (its first round ends 212.88 s after the wake, on pace) | 198.96, 185.04, 171.12, 157.2 s, all `pace=slow` | the 5th round after |
+  | One round with every answer at 2 s, no failure (span 262 s) | 202.48, 144.48, 86.48 s, all `pace=slow` | the 4th round after |
+  | Round woken 35 s late (the late-start limit) | 83.96 s (`pace=slow`), 70.04 s, 64.28 s | the 4th round after |
+
+  No row is wrong or lost: every one of those rounds stores all 522 symbols and none reaches its deadline. Rows come
+  later: after a round or a start 150 to 200 s late, the rows of the symbols at the end of the sorted order are
+  readable around `e + 360 s` to `e + 450 s` on the ideal path (instead of `e + 265 s`) and around `e + 660 s` to
+  `e + 750 s` on the late path, past R1; the consumer fails closed (`series_stale`). **It happens at every start**
+  (deployment, restart): the first round after a start begins late whenever the task starts between a wake and that
+  round's deadline, 285 of every 300 s, so a start 150 s after the wake is typical. The catch-up is delayed with it:
+  after that start the first five idle windows start no page (`end=previous-round`) and pages begin in the sixth,
+  about 25 minutes later than after a start at the wake. Mitigations (a larger budget, `b = 700` raises the lead to
+  177; or skipping a first round that would start far too late) change behaviour or the approved budget and are not
+  part of A-7: the user decides. Tests: `test_a_late_or_slow_round_echoes_into_the_following_rounds` and
+  `test_a_start_after_the_wake_delays_the_rounds_and_the_catch_up` (`tests/collector/test_open_interest_latency.py`),
+  each against a before case (an on-time, on-pace round, or a start at the wake).
+
+**R1 latency at the shipped subset (A-6; superseded for the shipped files by A-7, whose figures follow this block).** Scope: `S = 200`, `b = 400`, two slots, so `c = 1`, `n = 200`, `reserve = 50`,
 `round_cost = 252`, backfill share 148. The request of Sentaris Engine (R1): the row of period end `e` readable by
 `e + 600 s`. "Readable" is the stamp plus 2 s. The figures are labelled by their kind: **measured** is read from the
 local Collector, **estimated** is derived by linear extrapolation or from the code and is not a measurement.
@@ -457,7 +501,7 @@ not at `c = 1`):
 | Rows not yet published at their request | ≈ 1.8 % |
 | Publication delay (E-5, 18 rows) | 29.4–186.8 s |
 
-*Estimated.* Model: a successful request holds an in-flight slot for 0.48 s (the measured 4.2 symbols/s at 2 slots); a
+*Estimated.* Model: a successful request holds an in-flight slot for 0.48 s (4.2 symbols/s at 2 slots, the slowest rate measured above); a
 failed request holds it for `f`. Every attempt, retry included, runs inside the round's semaphore. The adapter sets no
 CCXT timeout, so a timed-out request holds its slot for CCXT's default `f = 10 s`
 (`ccxt.async_support.binanceusdm().timeout = 10000`). A connection refusal or an HTTP error answer is fast
@@ -503,22 +547,76 @@ same model). A late start of 50 s is also met with zero margin (`e + 600.0 s`). 
 pinned by a pair of tests, one at it and one above it (`F = 10` / `11` at `f = 10 s`, the deadline edge `F = 49` /
 `50`, a late start of 50 s / 51 s).
 
-For the shipped subset (`S = 200`): `c = 1`, `p ≈ 48 s`. Rows published within 200 s (about 98 % in the measurement)
+In A-6, for the shipped subset (`S = 200`, two slots): `c = 1`, `p ≈ 48 s`. Rows published within 200 s (about 98 % in the measurement)
 are stored by about `e + 250 s`; late-published rows by about `e + 550 s`, 50 s inside R1. A round that starts 30 s
 late still fits (`p ≈ 78 s`, `e + 580 s`); the 80 s start after a restart does not (`e + 630 s`), and those rows
 fail closed in the consumer (`series_stale`). Health side effect: `expected_after_ms + lag_threshold_ms = 560 s`; a
 late-path row readable after `e + 560 s` shows its series as `stale` in `/health/ingest` for those seconds, which is a
 correct reading of the rule.
 
-Even with an unlimited budget, 522 symbols in one round would store a late-published row only about `e + 626 s`
-(`e + 500 s + p + 2 s` at `p ≈ 124 s`), so a subset is needed for the timing as well as for the budget.
+Even with an unlimited budget, 522 symbols in one round at two requests in flight would store a late-published row only
+about `e + 626 s` (`e + 500 s + p + 2 s` at `p ≈ 124 s`), so A-6 needed a subset for the timing as well as for the
+budget. A-7 removes the need: four requests in flight halve `p` (below).
+
+**R1 latency at every configured symbol (A-7, 2026-11-17).** Scope: `S = 522` (`symbols = "all"` in the shipped files),
+`b = 640`, so `c = 1`, `n = 522`, `reserve = 50`, `round_cost = 574`, backfill share 66, four requests in flight
+(`MAX_IN_FLIGHT = ROUND_IN_FLIGHT = 4`). R1 stays as above: the row of period end `e` readable by `e + 600 s`.
+**Nothing here is measured at four slots**; every figure is *simulated (fake clock)* or *estimated* until the soak,
+evidence **E-8**, is recorded.
+
+*Measured today, two slots* (local Collector, A-6 code, `c = 1`, 200 symbols, 2026-11-17; design 2.5): a round's span
+33 to 34 s, `request_ok_p50_ms` 323, `request_ok_p99_ms` 615. This is the rate the estimate extrapolates from (5.9
+symbols/s per two slots; the A-6 model is 4.2 symbols/s, the slowest rate measured in A-6, 0.48 s per request).
+
+*Estimated, by linear extrapolation* (`p` is the symbol's position in the round; the ideal path is
+`e + 200 s + p + 2 s`, the late path `e + 500 s + p + 2 s`):
+
+| Slots | `p` at the rate measured today | `p` at the A-6 model (4.2 symbols/s per two slots, 0.48 s per request) | Ideal path | Late path |
+|---|---|---|---|---|
+| 2 | 88 s | 124 s | `e + 290 s` to `e + 326 s` | `e + 590 s` to **`e + 626 s`** |
+| **4** | **44 s** | **63 s** (`131 × 0.48 s = 62.88 s`) | **`e + 246 s` to `e + 265 s`** | **`e + 546 s` to `e + 565 s`** |
+
+*Simulated (fake clock)*, `tests/collector/test_open_interest_latency.py` (the real task and the real budget on a model
+of the network, not a measurement of Binance): a success holds a slot 0.48 s, a fast failure 0.5 s, a slow one 10 s; the
+522 sorted requests are list-scheduled on four slots, so the last symbol's request starts at `e + 262.4 s` and its row is
+stored `p = 131 × 0.48 s = 62.88 s` after the wake. With the model, `p ≈ ((n − F) × 0.48 s + F × f) / 4` for `F`
+failing first attempts of slot time `f`; the retries run after the last symbol.
+
+| Scenario | Stored-and-readable by | R1 |
+|---|---|---|
+| Ideal, published before the request (`p ≤ 62.88 s`) | ≤ `e + 265 s`; *simulated*: `e + 264.88 s` | met, 335 s inside |
+| Ideal, published after the request | ≤ `e + 565 s`; *simulated*: `e + 564.88 s` | met, 35 s inside |
+| `F` fast failures (`f ≈ 0.5 s`), any `F ≤ 522`, reserve exhausted or not | every row the round stores (retries included) ≤ `e + 274 s` (last first attempt `p ≤ 65.5 s`, then 50 retries on four slots, 13 × 0.48 s); the last symbol's late row ≤ `e + 568 s`, since retries do not delay it; *simulated*: `F = 60` last symbol's late row `e + 565.18 s`, `F = 521` `e + 567.48 s`; with `F = 522` the last symbol fails too and gets no ticket in either round, so its late row is not stored by the next round (the exhausted lines) | met, except `F = 522` for the last symbol |
+| Slow failures in the round that serves the late path, `f = 10 s` (default timeout) | `p' ≈ 63 s + F × 2.4 s`: met while `F ≤ 14` (`p' ≤ 98 s`); *simulated*: `F = 14` `e + 598.16 s`, `F = 15` `e + 600.56 s` (A-6, two slots: `F ≤ 10`) | met while `F ≤ 14`; **missed** from `F = 15` for late-published rows of symbols after the failures in sorted order; early rows met |
+| Slow failures before the last symbol, `F ≥ 94` at `f = 10 s` | the last symbol's first attempt ends after the round deadline (285 s after the wake); *simulated*: `F = 93` ends 284.24 s after the wake, `F = 94` 286.56 s and the symbol ends `deadline`; with `F = 120` a healthy next round stores the early row of an unfinished symbol by `e + 500 s + p'`, within 600 s | early rows met if the next round is healthy; late rows missed |
+| Reserve exhausted, the unretried symbol's next request succeeds | its row comes from the next round: `e + 500 s + p'`; *simulated*: ≤ `e + 570 s` (`p' ≤ 62.88 s` plus up to 5 s of limiter wait plus 2 s) | met |
+| Exhausted, and the next request also fails | `e + 800 s + p`; *simulated*: after `e + 800 s` | **missed**, fail closed (`series_stale`) |
+| Limiter contention: backfill saturated, previous round on schedule **and on pace** (`pace_limit_ms(522) = 78 600 ms`) | `p' ≤ 62.88 s + 5 s`; *simulated*: ≤ `e + 570 s` | met |
+| Previous round late (> 5 s) or slow (span above the pace limit): the late round itself | the backfill gate counts that round in full and starts no page; a late start `L` gives `p' ≈ L + 63 s` for the round that starts late (the rounds after it: next line); *simulated*: a start 30 s late is readable by `e + 600 s`, the edge is 35 s late (`e + 599.88 s`), 36 s late misses (`e + 600.88 s`) | met up to a late start of 35 s; the observed 30 s stall fits, the 80.6 s start after a restart misses (estimated `e + 646 s`) |
+| The rounds after a late or slow round (healthy network; the echo, P-10 Timing) | a round is 523 of the 640 starts, so the next one has a lead of 117 starts and then waits for the previous round's starts to expire: each following round ends about 13.92 s earlier than the one before, for three to four rounds (15 to 20 minutes); *simulated*: after a round 200 s late 248.96, 235.04, 221.12, 207.2 s after the wake; after a start 150 s after the wake (every deployment or restart that does not start at a wake) 198.96, 185.04, 171.12, 157.2 s; after a round with every answer at 2 s 202.48, 144.48, 86.48 s; after a round 35 s late 83.96, 70.04, 64.28 s; normal 62.88 s | early rows met; late rows of the symbols at the end of the sorted order **missed** (around `e + 660 s` to `e + 750 s`) in the rounds after a round or a start 150 to 200 s late; met after a round 35 s late; no row lost |
+| The round's server-time call fails (round `untrusted`, nothing stored) | rows come from the next round; *simulated*: early rows by `e + 565 s` (`e + 564.88 s`) | early rows met; late rows missed |
+| A `429` pause (≥ 300 s, shared with funding) | at least one round lost | **missed** for the pause; fail closed |
+| An open interest write waiting for candle writes while it holds its slot (P-9) | bounded only by the round deadline | **not bounded**; missed when the wait is long |
+
+The thresholds that moved (`F = 14` / `15`, the deadline edge `F = 93` / `94`, a late start of 35 s / 36 s) are pinned
+by a pair of tests each, as in A-6; the echo is pinned round by round against a before case. The A-6 failure table
+treated a round that waits for its predecessor as a corner case (two consecutive fully retried rounds); at 522 of 640
+it follows every late or slow round, and every start that does not fall on a wake. With four slots the late path stays 35 s inside 600 s in an ideal run on the model
+(`e + 564.88 s`) and 14 symbols may fail slowly, where A-6 at 200 symbols and two slots allowed 10.
+
+Health side effect, as in A-6: `expected_after_ms + lag_threshold_ms = 560 s`. A late-path row readable at
+`e + 564.88 s` (model) shows its series as `stale` in `/health/ingest` for a few seconds. That is a correct reading of
+the rule; `lag_threshold_ms` (shared with candles) is not changed.
 
 **Verification.** (1) A deterministic simulation on the fake clock (`tests/collector/test_open_interest_latency.py`)
-runs the real task and the real budget with a fake source, at `S = 200`, `b = 400`: each line of the table has a test
-asserting its bound or, for a "missed" line, that the row is readable only after `e + 600 s`; a threshold is pinned by a met / missed pair. It is a
+runs the real task and the real budget with a fake source, at `S = 200`, `b = 400` (A-6) and, since A-7, at
+`S = 522`, `b = 640` with four slots: each line of the table has a test asserting its bound or, for a "missed" line,
+that the row is readable only after `e + 600 s`; a threshold is pinned by a met / missed pair. It is a
 measurement of the code on a model of the network, not of Binance. (2) After deployment a soak measurement from production,
 `readable_by_ms − time_ms` per row over 24 h and the history call durations of the hourly measurement line (`request_ok_*_ms`, `request_failed_*_ms`, README), is
-recorded here as evidence E-7 (**measured**). It is not a release gate: no latency is guaranteed.
+recorded here as evidence E-7 (**measured**; the open A-6 soak). The soak of A-7, at four slots and 522 symbols, is
+evidence **E-8**: `readable_by_ms − time_ms` per row over 24 h and, per round, the first and last stamp after the wake.
+Neither is a release gate: no latency is guaranteed.
 
 ### P-11 API
 
@@ -561,7 +659,7 @@ give the same plan):
 
 **Catch-up execution:**
 
-- Pages run only from the backfill share of the budget (P-10, 100–378 per 5 min depending on `S`) and only between
+- Pages run only from the backfill share of the budget (P-10, 25 to 678 per 5 min depending on `S` and `b`: 66 at the shipped 522 symbols and `b = 640`) and only between
   rounds (they stop 15 s before the next round is due, like the candle backfill's idle window [C S16 D5]). Symbols
   that are not open interest symbols (P-13) get no page, so series of symbols that left the list are not completed
   (A-6). The gate leaves `reserve(n) + 2` starts free for the next round and counts a late or slow previous round
@@ -575,8 +673,12 @@ give the same plan):
 - **Progress per cycle** re-derives the holes from the stored rows at the start of every idle window, like the
   candle backfill [C S16], so a hole filled by a round is never requested again.
 - **Bound:** a fresh 29-day catch-up is 17 pages per series: 170 pages for 10 symbols (one idle window at the
-  378 share), 10 200 pages for 600 symbols (about 5.7 hours at the 148 share). Rounds keep the newest data current
-  meanwhile.
+  378 share), 10 200 pages for 600 symbols (about 5.7 hours at the 148 share of A-6 at `b = 400`, `c = 3`; about 3 hours at the
+  288 share of A-7 at `b = 640`, `c = 2`), 8 874 pages for the shipped 522 symbols (about 11 hours at the 66 share).
+  Rounds keep the newest data current meanwhile. With the shipped `backfill_days = 7` a series needs at most 5 pages
+  (2 016 slots). After a pause longer than 10 minutes (the overlap of the rounds) every series needs one page: 522
+  pages at the backfill share of 66 are about 40 minutes (A-7; in A-6 two windows for 200 symbols at the share of
+  148); the rounds keep the newest rows current meanwhile.
 
 **Holes Binance does not serve (answered, but without the row).** Binance documents that periods without trades
 have no record and are never backfilled [D]; such a slot stays a hole forever and, without a rule, would be asked
@@ -617,7 +719,7 @@ enabled = true
 period = "5m"
 publication_delay_ms = 15000
 round_offset_ms = 200000
-budget_per_5min = 400        # integer, validated 100 <= value <= 400
+budget_per_5min = 640        # integer, validated 100 <= value <= 700 (A-7; 400 and 40 % before)
 backfill_days = 29           # integer, validated 1 <= value <= 30 (A-4): the retrieval horizon H of P-5
 symbols = "all"              # A-6: the string "all", or a non-empty list such as ["BTC/USDT:USDT", "ETH/USDT:USDT"]
 ```
@@ -627,8 +729,8 @@ table every key is required and unknown keys are an error (S20 rule) [C `config/
 (amendment A-6, decision D-1) is required and fixes the open interest symbols: `"all"` is every symbol of the venue
 (the behaviour before A-6), a list is exactly those symbols. The list is stated in the file and never derived at run
 time; its order does not matter (symbols are sorted for the rounds). `S` in P-10 is the number of open interest
-symbols. The cadence `c` is derived, not configured (P-10). Validation at start: `budget_per_5min` an integer in `[100, 400]`; **`backfill_days` an integer in `[1, 30]`: a larger value is a configuration error, the process exits with code 2 and starts nothing, also when the table is disabled (A-4)**; `c(S, budget_per_5min) ≤ 12`
-(at most 2 976 symbols at 400, 1 176 at 200 and 432 at 100); `round_offset_ms` in `[60 000, 280 000]`; **`symbols` the
+symbols. The cadence `c` is derived, not configured (P-10). Validation at start: `budget_per_5min` an integer in `[100, 700]` (A-7; `[100, 400]` before); **`backfill_days` an integer in `[1, 30]`: a larger value is a configuration error, the process exits with code 2 and starts nothing, also when the table is disabled (A-4)**; `c(S, budget_per_5min) ≤ 12`
+(at most 6 756 symbols at 640, 7 476 at 700, 3 876 at 400, 1 476 at 200 and 432 at 100; A-7); `round_offset_ms` in `[60 000, 280 000]`; **`symbols` the
 string `"all"` or a non-empty list of strings without duplicates, each exactly (case-sensitive) a symbol of the
 configured venue, because open interest is never collected for an instrument without candles; any other value (another
 string, an empty list, a number) or a missing key is a configuration error, the process exits with code 2, also when
@@ -637,16 +739,21 @@ symbol from the venue list therefore requires removing it from this list too, or
 that enables or contains `[open_interest]` and lacks `symbols` stops both processes at start; both shipped files add
 the key.
 
-*Shipped subset (A-6, decision D-3).* The shipped files list the **200 symbols with the largest 24 h quote volume**,
-chosen once from the public Binance ticker (no credentials) and written into both files, never derived at run time
-(`S = 200` gives `c = 1` at `b = 400`, P-10). The list itself is the `symbols` array of the files; the revision
-history (A-6, item 2) records the snapshot time and the rule.
+*Shipped value (A-7, 2026-11-17).* Both shipped files set `symbols = "all"` and `budget_per_5min = 640`: every venue
+symbol written in the same file (522) is collected at `c = 1`, with room for 41 more (`c = 1` up to 563 at 640). Nothing
+is derived at run time: `S` is the file's venue symbol count. A symbol added to the venue list later raises `S`; the
+cadence stays 1 up to 563 and then becomes 2, **visibly** in `rule.cadence`. This supersedes the A-6 subset (decision
+D-3, the 200 symbols with the largest 24 h quote volume, chosen once on 2026-11-16 and recorded in the revision history,
+A-6 item 2); the key `symbols` and the list syntax stay.
 
 *Symbols that leave the list.* Their stored series stay (data is never deleted). They are no longer requested and the
 backfill plans no holes for them (P-12); `GET /v1/open-interest` and its `/coverage` keep answering `200` for them,
 and their slots after the newest row become `due`, then `stale`, judged with the list's rule. `/health/ingest`
 `open_interest` keeps counting them (`scope: "stored_series"`) with `configured: false`; the additive `collected`
-object (P-11, contract 6.5.8) judges only the listed series.
+object (P-11, contract 6.5.8) judges only the listed series. Since A-7 the symbol overview tool tells such a series
+from one never stored: for an instrument with `open_interest_period: null` it asks the coverage endpoint, a `200` makes
+the symbol `frozen` ("not collected any more; stored history ends at ..."), `unknown_series` keeps `not_collected`, and
+any failure is never `not_collected` (INV-154). The API and its contract do not change.
 
 ### P-14 Deployment and migration impact
 
@@ -699,12 +806,12 @@ Each slice adds its tests first. Live tests stay under `make live`, never in `ma
 | Rate limiting | the sliding window never allows more than `budget` starts in any 300 s (property test with a fake clock) | OI-3 |
 | Rate limiting | rounds pre-empt backfill: with the budget nearly used, a round request is granted and a backfill page waits | OI-4 |
 | Rate limiting | `429` pauses rounds and backfill for `max(Retry-After, 300 s)`; repeated `429` doubles up to 1 h; `418` stops the task; candle requests continue throughout | OI-3/OI-4 |
-| Rate limiting | `c(S, 400)` for S = 1, 149, 150, 248, 249, 300, 522, 600, 2 976 is 1, 1, 1, 1, 2, 2, 3, 3, 12 (A-6; the values before A-6 for 150, 300, 522, 600 were 2, 3, 4, 5); S = 2 977 is refused | OI-1, A-6 Task 1 |
-| Rate limiting | lower budgets: `c(10, 100) = 1`, `c(36, 100) = 1`, `c(37, 100) = 2`, `c(432, 100) = 12`, S = 433 at b = 100 refused; `c(600, 200) = 7` (A-6; 9 before); the backfill share is ≥ `b − floor(3b / 4)` in every accepted case | OI-1, A-6 Task 1 |
-| Rate limiting | `budget_per_5min` 99, 401, 0, -1, 250.0, `"400"` and a missing key are config errors naming the key; 100 and 400 are accepted | OI-4 |
+| Rate limiting | `c(S, 400)` for S = 200, 248, 249, 522, 600, 3 876 is 1, 1, 1, 2, 2, 12 (A-7; under the A-6 rule 249, 522, 600, 2 976 were 2, 3, 3, 12 and 2 977 was refused, before A-6 150, 300, 522, 600 were 2, 3, 4, 5); S = 3 877 is refused | OI-1, A-6 Task 1, A-7 Task 1 |
+| Rate limiting | lower budgets: `c(10, 100) = 1`, `c(36, 100) = 1`, `c(37, 100) = 2`, `c(432, 100) = 12`, S = 433 at b = 100 refused; `c(600, 200) = 5` (A-7; 7 under A-6, 9 before); the backfill share is ≥ `b − steady(b)` = 25 in every accepted case | OI-1, A-6 Task 1, A-7 Task 1 |
+| Rate limiting | `budget_per_5min` 99, 701, 0, -1, 250.0, `"400"` and a missing key are config errors naming the key; 100 and 700 are accepted (A-7; 401 was refused and 400 was the maximum before) | OI-4, A-7 Task 3 |
 | Rate limiting | the limiter built from `b = 100` never allows more than 100 starts in any 300 s, with rounds, retries, time and backfill all competing (fake clock) | OI-3/OI-4 |
 | Rate limiting | the API and the Collector derive the same `c` from the same config file, for b = 100, 200, 400 | OI-4/OI-5 |
-| Rate limiting | every symbol is asked exactly once per `c` rounds, and no 5-minute window exceeds `ceil(S / c) + min(50, ceil(S / c)) + 2` round, retry and time starts (fake clock, S = 600, b = 400 and S = 600, b = 200; the bound before A-6 was `2 × ceil(S / c) + 2`) | OI-4, A-6 Task 3 |
+| Rate limiting | every symbol is asked exactly once per `c` rounds, and no 5-minute window exceeds `ceil(S / c) + min(50, ceil(S / c)) + 2` round, retry and time starts (fake clock, S = 600, b = 400 and S = 600, b = 200; the bound before A-6 was `2 × ceil(S / c) + 2`); with four slots and every request class competing, the starts never exceed `b = 640` in any 300 s (A-7) | OI-4, A-6 Task 3, A-7 Task 2 |
 | Late publication | ideal run (no errors, instant writes), `c = 5`: a row published after its symbol's request is stored by the symbol's next request, within the planned `c × 5 min + 200 s + p` (A-6) | OI-4, A-6 Task 5 |
 | Late publication | the next request of that symbol fails (injected error, then `429`): the row is stored by a later request or the backfill; until then its slot is `not_yet_expected`, `due` or `stale`, never `present`, and no row is fabricated | OI-4/OI-5 |
 | Backfill holes | a slot answered without its row 3 times (cooldowns 1 h, 6 h) is not requested again in the run; it stays `missing`; nothing is written about it | OI-4 |
@@ -728,18 +835,21 @@ Each slice adds its tests first. Live tests stay under `make live`, never in `ma
 | Independence | `[open_interest]` absent → no open interest client is created, no request is made, candle behavior is byte-identical in the existing test suite | OI-4 |
 | Overlap | a round still running at the next round's due time → the next starts after it, never concurrently; a round past its deadline is skipped and logged | OI-4 |
 | Deployment | API built for version 2 against a version 1 database → `503`; migration 1→2 on a copy of a v1 database with candles keeps every candle row (checksum of the table before and after) | OI-2 |
-| Rate limiting (A-6) | exhaustive over every integer `b` in `100..400` and every `S` from 1 to the largest accepted plus 1: `c` is minimal for `round_cost(S, c) ≤ steady(b)`; `1 ≤ c ≤ 12` and `CadenceError` exactly above the closed-form largest `S`; the new `c` never exceeds the one of the pre-A-6 rule (kept in the test as the oracle); the backfill share ≥ `b − steady(b)` ≥ 25; `round_cost` plus share equals `b`; `c` is non-decreasing in `S` and non-increasing in `b`. Stays in the default suite | A-6 Task 1 |
+| Rate limiting (A-6, A-7) | exhaustive over every integer `b` in `100..700` (A-7; `100..400` in A-6) and every `S` from 1 to the largest accepted plus 1: `c` is minimal for `round_cost(S, c) ≤ steady(b)`; `1 ≤ c ≤ 12` and `CadenceError` exactly above the closed-form largest `S`; the new `c` never exceeds the one of the pre-A-6 rule or of the A-6 rule (`steady = floor(3b / 4)`, kept in the test as oracles); `steady(b) = b − 25` and the backfill share ≥ `b − steady(b)` = 25 (INV-152); the fixed points `c(522, 640) = 1`, `c(563, 640) = 1`, `c(564, 640) = 2`, `c(523, 600) = 1`, `c(524, 600) = 2`, `c(522, 400) = 2`, `largest(640) = 6 756`, `largest(400) = 3 876`, `largest(200) = 1 476`, `largest(100) = 432`; `round_cost` plus share equals `b`; `c` is non-decreasing in `S` and non-increasing in `b`. Stays in the default suite | A-6 Task 1, A-7 Task 1 |
 | Rate limiting (A-6) | atomic reserve: 200 symbol coroutines fail at the same instant on the fake clock with a source that yields between the limiter grant and the answer → exactly 50 tickets taken, at most 50 retry requests reach the source, 150 symbols end `retry_reserve_exhausted`; `try_take_retry` returns `True` 50 times then `False`, never decrements, is not a coroutine function, a ticket of a retry cancelled at the deadline stays taken, a new round starts at 0 | A-6 Task 3 |
 | Rate limiting (A-6) | with `n = 200` and 60 injected request errors exactly 50 retries start and 10 symbols end `retry_reserve_exhausted`; with 10 errors all 10 are retried; a `429` pause, a refusal and an absent row take no ticket; a write `busy` error takes one; the `oi-round` line reports `retry_reserve_exhausted=10` | A-6 Task 3 |
-| Pacing (A-6) | with the budget counted in the source and the backfill share saturated: after an on-schedule, on-pace previous round the next round's starts wait at most 5 s; after a slow one (span above `pace_limit_ms(n)`) the backfill gate starts no page, the next round competes only with the previous round's own starts (which began 300 s earlier) and its starts never wait; a slow round followed by a healthy network does not make the round after it slow; `pace_limit_ms(200) = 60 000`, `pace_limit_ms(131) = 39 600`; the `oi-round` line shows `span_ms` and `pace=ok` or `pace=slow` by the same rule, and the window after a late or slow round ends `end=previous-round` when it stopped only because that round was counted in full (as in the tested scenarios); other refusals keep `end=budget` | A-6 Task 4, final fix wave |
+| Pacing (A-6) | with the budget counted in the source and the backfill share saturated: after an on-schedule, on-pace previous round the next round's starts wait at most 5 s; after a slow one (span above `pace_limit_ms(n)`) the backfill gate starts no page, the next round competes only with the previous round's own starts (which began 300 s earlier) and its starts never wait; a slow round followed by a healthy network does not make the round after it slow (at 200 symbols and `b = 400`; at 522 and 640 the round itself waits for its predecessor's starts for three to four rounds, the echo of P-10, A-7); `pace_limit_ms(200) = 60 000`, `pace_limit_ms(131) = 39 600` (two slots, A-6; four slots since A-7: 30 000 at 200, 78 600 at 522, see Slots (A-7)); the `oi-round` line shows `span_ms` and `pace=ok` or `pace=slow` by the same rule, and the window after a late or slow round ends `end=previous-round` when it stopped only because that round was counted in full (as in the tested scenarios); other refusals keep `end=budget` | A-6 Task 4, final fix wave |
 | Contention (A-6) | the hourly measurement line carries `request_ok_p50_ms`, `request_ok_p99_ms`, `request_ok_max_ms`, `request_failed_p50_ms`, `request_failed_p99_ms` and `request_failed_max_ms`: the CCXT history call alone, timed in the adapter after the slot, budget and pause waits (decision D-6) | A-6 Task 4 |
-| Late publication (A-6) | latency simulation on the fake clock at `S = 200`, `b = 400`: each line of the table under P-10 "R1 latency" has a test asserting its bound, or for a "missed" line that the row is readable only after `e + 600 s`, with a met / missed pair at each threshold; the late path is exercised for the last symbol in sorted order | A-6 Task 5 |
+| Late publication (A-6) | latency simulation on the fake clock at `S = 200`, `b = 400` (A-6; A-7 re-runs it at `S = 522`, `b = 640`, four slots, next row): each line of the table under P-10 "R1 latency" has a test asserting its bound, or for a "missed" line that the row is readable only after `e + 600 s`, with a met / missed pair at each threshold; the late path is exercised for the last symbol in sorted order | A-6 Task 5 |
 | Configuration (A-6) | `symbols` missing, `""`, `"ALL"`, `[]`, `[1]`, a duplicate, a symbol not in the venue, a symbol in another case → config errors naming the key; `"all"` and a list accepted; checked also with `enabled = false`; the cadence error uses the list's `S` | A-6 Task 2 |
 | Rate limiting (A-6) | the Collector and the API derive the same `c` and `expected_after_ms` from a file with a list | A-6 Task 6 |
 | Subset (A-6) | only listed symbols are requested in rounds and backfill (the CLI wiring builds the task from the list); an unlisted venue symbol with stored rows answers `200` with `due`/`stale` after its newest row and appears in `behind` with `configured: false` | A-6 Task 3, Task 6 |
 | Health (A-6) | `collected`: 200 listed series and 322 retired, stale series → the outer object unchanged (`behind` full of retired series, `status: "behind"`) and `collected.status: "current"`; one listed series stale → first entry of `collected.behind`, `collected.status: "behind"`; a listed symbol without a row → `never_stored: 1` and `series_count + never_stored = symbol_count`; a conflict on a retired series counts only in the outer object; with `symbols = "all"` the outer fields are byte-identical to a golden captured from `main` before A-6 on the same seeded database, the same `as_of_ms` and the same file without the key; with `"all"`, `collected` equals the outer counts when every stored series has the configured venue, a venue symbol and the configured period | A-6 Task 6 |
 | Instruments (A-6) | `open_interest_period` is `"5m"` for listed symbols on every timeframe entry, `null` for the others, `null` everywhere when `[open_interest]` is disabled or absent; the other fields and the order are unchanged | A-6 Task 7 |
-| Overview (A-6) | an instrument with `open_interest_period: null` shows "not collected", is not ranked or coloured as a problem, gets no open interest coverage request, and the candle summary's state keys are unchanged; the symbol detail view shows "not collected" instead of handling `unknown_series` | A-6 Task 9 |
+| Overview (A-6) | an instrument with `open_interest_period: null` shows "not collected", is not ranked or coloured as a problem, gets no open interest coverage request, and the candle summary's state keys are unchanged; the symbol detail view shows "not collected" instead of handling `unknown_series` (the "gets no open interest coverage request" part is superseded by A-7, rows below) | A-6 Task 9 |
+| Slots (A-7) | `ROUND_IN_FLIGHT == MAX_IN_FLIGHT == 4` for open interest (INV-153), funding's `MAX_IN_FLIGHT == 2` unchanged; at most four open interest requests active at once, server-time calls included; `pace_limit_ms(522) = 78 600`, `pace_limit_ms(200) = 30 000` | A-7 Task 2 |
+| Late publication (A-7) | latency simulation on the fake clock at `S = 522`, `b = 640`, four slots: the ideal and the late path and each failure line of the A-7 table under P-10 "R1 latency", thresholds pinned by pairs (`F = 14` / `15`, `F = 93` / `94`, a late start of 35 s / 36 s) | A-7 Task 2 |
+| Overview (A-7) | an instrument with an explicit `open_interest_period: null` is asked once per refresh: coverage `200` gives `frozen` with the newest row and its age, `unknown_series` gives `not_collected`, a `5xx`, a malformed body, a transport error and the deadline give the failure states and never `not_collected` or `ok` (INV-154); an absent key is unchanged; the summary has the key `frozen` and its total equals the symbol count; the detail shows the sentence "not collected any more; stored history ends at ..." and draws no series | A-7 Task 4, Task 5 |
 
 ### P-16 Slices
 
@@ -757,7 +867,9 @@ New invariant register rows mirror INV-007/008/009/012 for open interest and add
 stops candle collection" (evidence: the independence tests above) and "open interest requests stay within the
 budget" (evidence: the rate limiting tests). Amendment A-6 adds INV-146 to INV-151 (the shared reserve, the listed
 symbols only, atomic tickets, `collected`, `open_interest_period`, the pace rule) and extends INV-087 and INV-090 to
-the key `symbols` and the new formula.
+the key `symbols` and the new formula. Amendment A-7 adds INV-152 to INV-154 (`steady(b) = b − 25` and the backfill
+floor of 25, four slots in the domain and the adapter, the `frozen` overview state), extends INV-087 and INV-090 to
+the range `100..700` and the shipped 640, and updates INV-081 to four slots.
 
 ## Consequences
 
@@ -766,17 +878,22 @@ the key `symbols` and the new formula.
   29 days that was never stored (P-7, P-12).
 - Candle contracts, tables, schedule and limits do not change. Open interest takes its own client, budget, writer
   connection and time slot (P-9).
-- At the architecture's 600-symbol target each symbol is asked every 15 minutes (`c = 3`, A-6; `c = 5` before); the
-  stored data stays at 5m and the planned latency in an ideal run is up to about 18 minutes, `1 100 s + p` (P-10).
-  No latency is guaranteed; the read side reports what is not yet stored. Up to 248 symbols keep `c = 1` at `b = 400`. A lower
-  `budget_per_5min` raises `c`.
-- With the shipped subset of 200 symbols (A-6) `c = 1`: a row published within 200 s is stored by about `e + 250 s`
-  and a late-published row by about `e + 550 s` in an ideal run, estimated and labelled as such (P-10, "R1 latency").
-  Rounds that start late, slow failures, a `429` pause and long writer waits can miss `e + 600 s`; the consumer fails
-  closed on those rows.
-- The open interest symbols are a list in the file (P-13). Removing a symbol from the venue list requires removing it
-  from this list too. Series of symbols that leave the list stay stored, go `stale` and are no longer collected; the
-  `collected` object keeps health about the collected symbols readable (P-11).
+- At the architecture's 600-symbol target each symbol is asked every 10 minutes at the shipped `b = 640` (`c = 2`,
+  A-7; `c = 3` at `b = 400` under A-6, `c = 5` before); the stored data stays at 5m and the planned latency in an
+  ideal run is up to about 13 minutes, `800 s + p` (P-10). No latency is guaranteed; the read side reports what is not
+  yet stored. Up to 563 symbols keep `c = 1` at `b = 640` (323 at `b = 400`). A lower `budget_per_5min` raises `c`.
+- With every venue symbol collected (A-7, 522 symbols, `b = 640`) `c = 1`: a row published within 200 s is stored by
+  about `e + 265 s` and a late-published row by about `e + 565 s` in an ideal run, with four requests in flight;
+  *simulated* on a model and *estimated*, not measured until the soak (E-8; P-10, "R1 latency"). Rounds that start
+  late, slow failures, a `429` pause and long writer waits can miss `e + 600 s`; the consumer fails closed on those
+  rows.
+- A-7 uses 64 % of the documented 1 000 requests per 5 minutes (O-2); the user confirmed that nothing else on the IP
+  calls `/futures/data/*`. Collector and API derive `c` from the same file and the same rule, so they are deployed and
+  rolled back together (A-7, item 7).
+- The open interest symbols are `"all"` or a list in the file (P-13); the shipped files say `"all"`. Removing a symbol
+  from the venue list requires removing it from a list too. Series of symbols that leave the list stay stored, go
+  `stale` and are no longer collected; the `collected` object keeps health about the collected symbols readable (P-11),
+  and the overview shows them as `frozen` (A-7).
 - The reserve is shared, so under a broad outage the symbols early in sorted order are retried and the rest wait for
   their next request or the backfill; after a slow round the next idle window gets no backfill (P-10).
 - Holes Binance does not serve cost at most three requests per process run each, plus one per restart (P-12).
@@ -790,10 +907,10 @@ the key `symbols` and the new formula.
 | ID | Question | Proposal in this ADR |
 |---|---|---|
 | O-1 | Deployment: accept a short API outage, or a two-step compatible rollout with an ADR-0002 P-8 amendment? | accept the outage (P-14) |
-| O-2 | Budget: default and maximum 400 of 1 000 per 5 min (40 %), minimum 100, leaving at least 60 % for other users of the IP. | 400 (P-10) |
+| O-2 | Budget: default and maximum 400 of 1 000 per 5 min (40 %), minimum 100, leaving at least 60 % for other users of the IP. | 400 (P-10). **Answered by A-7 (2026-11-17):** maximum 700 (70 %), shipped **640** (64 %, 36 % of the documented 1 000 left), because the user confirmed that nothing else on the IP calls `/futures/data/*`; the README requirement is now at most 360 other calls per 5 minutes |
 | O-3 | Name of the "not yet expected" state: `not_yet_expected` (rule-based, same as candles) or the review's `not_yet_published`? | `not_yet_expected` (P-7) |
 | O-4 | `conflicted_series` in `/health/ingest` for open interest makes open interest health stricter than candle health. Keep, or mirror candles (no conflict count)? | keep (P-8) |
-| O-5 | Latency at scale: is a planned latency of up to ~28 minutes (ideal run, no guarantee) acceptable at 600 symbols and `b = 400` (`c = 5`)? The alternative is a higher budget share than 40 % (O-2). | accept (P-10). **Answered by A-6 (2026-11-16):** the 40 % share is kept; the shared retry reserve lowers `c` to 3 at 600 symbols (up to `1 100 s + p`, about 18 minutes), and the request for a row stored by `e + 600 s` is met in an ideal run by a configured subset of 200 symbols with `c = 1` (estimated, P-10 "R1 latency"; P-13), not by a higher budget |
+| O-5 | Latency at scale: is a planned latency of up to ~28 minutes (ideal run, no guarantee) acceptable at 600 symbols and `b = 400` (`c = 5`)? The alternative is a higher budget share than 40 % (O-2). | accept (P-10). **Answered by A-6 (2026-11-16):** the 40 % share is kept; the shared retry reserve lowers `c` to 3 at 600 symbols (up to `1 100 s + p`, about 18 minutes), and the request for a row stored by `e + 600 s` is met in an ideal run by a configured subset of 200 symbols with `c = 1` (estimated, P-10 "R1 latency"; P-13), not by a higher budget. **Answered again by A-7 (2026-11-17):** the user chose the higher budget share after all (option B, shipped 640 of 1 000, 64 %, O-2) for every configured symbol; with `steady(b) = b − 25` and four requests in flight every one of the 522 symbols is at `c = 1`, with a late path of about `e + 565 s` in an ideal run (simulated, not measured, P-10 "R1 latency") |
 
 ## Part 3 — Evidence
 
@@ -960,3 +1077,67 @@ were throwaway in the session scratchpad and are not in the repository.
      enabled without `symbols`: 522 symbols) keeps those series: after A-6 the 322 unlisted ones are retired, the outer
      `open_interest` fields count them (`status` stays `behind`), and consumers that need the listed universe read
      `collected`.
+- **Amendment A-7** (2026-11-17, approved by the user; design
+  `docs/superpowers/specs/2026-11-17-adr-0003-a7-all-symbols-design.md`; plan
+  `docs/superpowers/plans/2026-11-17-adr-0003-a7-all-symbols.md`). Trigger: the user's request of 2026-11-17 for open
+  interest **and** funding rate for all symbols, for all calculations. It was found while investigating why
+  `BREV/USDT:USDT` showed no open interest on the overview page: BREV is rank 14 by 24 h volume and was not in the A-6
+  list of 200; the 322 unlisted series had been frozen since about 10:35 UTC. Funding rate already covers all 522
+  symbols; only open interest was limited. Decisions of 2026-11-17: **D-1** approved by the user, nothing else on the
+  Collector's IP calls `/futures/data/*`, so the budget share is raised (option B); **D-2** approved by the user, both
+  timing steps, B1 (the budget rule) and B2 (four requests in flight); **D-3** `steady(b) = b − 25`, the backfill floor
+  of 25 stays; **D-4** maximum 700, shipped 640; **D-5** four slots for open interest only; **D-6** `symbols = "all"` in
+  both shipped files, `R = 50`, `round_offset_ms` and `PACE_MS_PER_REQUEST` unchanged; **D-7** the overview state
+  `frozen`, requested by the user (level, rank and wording are the design's call). The A-6 D-3 subset of 200 symbols is
+  superseded by `symbols = "all"`.
+  1. **Budget rule.** `steady(b) = floor(3b / 4)` becomes `b − 25`; `n`, `reserve`, `round_cost`, the cap `c ≤ 12` and
+     the rule of the smallest `c` are unchanged. `b − 25 ≥ floor(3b / 4)` for every `b ≥ 100`, so the new `c` is never
+     above the old one and every configuration accepted before stays accepted. The largest `S` is 6 756 at 640,
+     3 876 at 400 (was 2 976), 1 476 at 200 (was 1 176) and 432 at 100 (unchanged); `c = 1` up to 563 symbols at
+     640 and up to 323 at 400 (248 before) (P-10, P-12, P-13).
+  2. **Range and shipped value.** `budget_per_5min` is validated `100..700` (400 before); the shipped files set 640:
+     `c = 1` for 522 symbols with room for 41 more, a backfill share of 66 per 5 minutes at 522, 64 % of the
+     documented 1 000 used and 36 % left (O-2, O-5, P-13).
+  3. **Four requests in flight.** `MAX_IN_FLIGHT` of the open interest adapter and `ROUND_IN_FLIGHT` of the domain go
+     from 2 to 4 (a test pins them equal, INV-153); funding keeps its own limiter and two slots. The budget counts
+     request starts, so four slots do not change the 640 per 5 minutes: they shorten the round.
+     `pace_limit_ms(n) = ceil(n / 4) × 600 ms`: 78.6 s at 522 and 30 s at 200 (INV-081, INV-151).
+  4. **Shipped `symbols`.** `symbols = "all"` in both files (522 venue symbols); the 200-symbol list and its D-3
+     comment are gone; the key and the list syntax stay (P-13).
+  5. **Planned latency.** At `S = 522`, `b = 640` the round position is about 63 s on the model (four slots) and the
+     ideal path is readable by about `e + 265 s`, the late path by about `e + 565 s`: **simulated** on the fake clock
+     (`e + 264.88 s` and `e + 564.88 s`) and **estimated**, not measured at four slots. The failure table is recomputed
+     (P-10, "R1 latency at every configured symbol"); the thresholds that moved are pinned by pairs of tests. New at
+     522 of 640: a late or slow round's pace carries into the next three to four rounds (the echo, P-10 Timing;
+     *simulated*), after every start that does not fall on a wake as well.
+  6. **Overview state `frozen`** (tool only; the API, its contract and its fields do not change). For an instrument
+     with an explicit `open_interest_period: null` the overview asks the coverage endpoint: `200` is `frozen` (newest
+     stored row and its age), `unknown_series` is `not_collected`, any other answer or failure is a failure state and
+     never `not_collected`; an absent key is unchanged. `frozen` has its own summary key, the warning level of
+     `behind`, ranks after `behind` and before `unverified`, and the symbol detail says "not collected any more;
+     stored history ends at ..." and draws nothing. New invariants INV-152 to INV-154; INV-081, INV-087 and INV-090
+     are extended.
+  7. **Release and rollback.** The Collector and the API derive `c` and `expected_after_ms` from the same file by the
+     same rule, so they are **deployed and rolled back together**: an old Collector with a new API (or the reverse)
+     would disagree. **The new build goes before the new file:** a file with `budget_per_5min` above 400 stops an A-6
+     build at start with exit code 2 (fail closed). A rollback file keeps a symbol count at which the A-6 and A-7
+     rules give the same `c`; the A-6 200-symbol list at `budget_per_5min = 400` does (`c = 1` under both), while
+     `"all"` (522) at 400 does not (3 under A-6, 2 under A-7). Rolling back is a configuration change plus a restart of
+     both processes; the A-7 build accepts the A-6 file, and an A-6 build accepts it too. **First-start catch-up
+     (estimate, by deployment time):** the 322 series retired by A-6 are asked again; while each series' hole is under
+     500 slots (41 hours) one page per series closes it, about 322 pages at the backfill share of 66 per 5 minutes,
+     about 25 minutes **only on an on-time start** (at a round's wake); with older holes a series needs up to 5 pages
+     at `backfill_days = 7` (up to about 2 hours in all), and slots older than 7 days stay unrecoverable
+     (`no_longer_recoverable`). A typical start falls between a wake and that round's deadline: its first round is
+     late, the next three to four rounds end late too and their idle windows start no page (the echo, P-10), so the
+     322 pages take **about 50 minutes after a typical start** (*simulated*: a start 150 s after the wake, the first
+     five windows start no page, pages begin in the sixth), and late-path rows miss `e + 600 s` for 15 to 20 minutes. Until then `/health/ingest`
+     `open_interest.status` is `behind`; afterwards the outer object and `collected` agree (522 current). Data is never
+     deleted or rewritten. A symbol added to the venue list later moves `S` toward 563 at 640 (beyond it `c` becomes 2,
+     visibly in `rule.cadence`).
+  8. **Soak.** `readable_by_ms − time_ms` per row over 24 h and, per round, the first and last stamp after the wake,
+     recorded as evidence **E-8**. E-7 is the open A-6 soak. It is measured at four slots and is not a release gate.
+  9. **Unchanged:** the schema (no migration), the row identity, the eligibility, the slot states, `readable_by_ms`,
+     the endpoints and their fields, the candle path, funding rate (its own budget, limiter and two slots),
+     `ExtensionPause`, `R = 50`, `round_offset_ms`, `publication_delay_ms`, `lag_threshold_ms` and `fetch-oi-once`.
+     `make bench-oi-write` and `make bench-health-oi` are re-run at 522 series and four slots, not changed.

@@ -6,6 +6,7 @@ as designed. The API's clock is fixed, so every state is exact. Written after th
 first run and is a check, not a red-green step.
 """
 
+import json
 import threading
 import time
 from collections.abc import Iterator
@@ -76,13 +77,13 @@ def serve(db_path: Path, *, open_interest: OpenInterestRule | None, listed: tupl
         thread.join(timeout=10)
 
 
-def seed(path: Path) -> None:
+def seed(path: Path, *, young_stops_at: int = NEWEST_EXPECTED) -> None:
     make_database(path)
     candle_times = range(S, AT - 2 * TF_MS + 1, TF_MS)
     # open interest rows, as slot ENDS: every series is current (a row for the newest expected slot)
     full = list(range(S1 - 100 * TF_MS, NEWEST_EXPECTED + 1, TF_MS))  # began before the window
     hole = [t for t in range(S1, NEWEST_EXPECTED + 1, TF_MS) if not S1 + 4000 * TF_MS <= t < S1 + 4003 * TF_MS]
-    young = list(range(S1 + 100 * TF_MS, NEWEST_EXPECTED + 1, TF_MS))  # began 100 slots into the window
+    young = list(range(S1 + 100 * TF_MS, young_stops_at + 1, TF_MS))  # began 100 slots into the window
     # a hole inside the stored history, in the first day of the window: older than the retrieval horizon
     unrecoverable = [t for t in range(S1, NEWEST_EXPECTED + 1, TF_MS) if not S1 + 100 * TF_MS <= t < S1 + 104 * TF_MS]
     conn = open_writer(path)
@@ -140,6 +141,7 @@ def test_the_real_answers_pass_validation_and_are_judged_as_designed(tmp_path: P
         "conflict": 0,
         "holes": 1,
         "behind": 0,
+        "frozen": 0,
         "ok": 3,
         "not_collected": 0,
     }
@@ -179,7 +181,7 @@ def test_disabled_makes_no_open_interest_call_and_leaves_the_candle_part_as_it_w
     assert body_of(enabled)["summary"] == body_of(disabled)["summary"]
 
 
-def test_a_symbol_the_api_does_not_collect_is_not_collected_and_never_asked(tmp_path: Path) -> None:
+def test_a_symbol_the_api_no_longer_collects_is_asked_and_frozen_or_not_collected(tmp_path: Path) -> None:
     db = tmp_path / "quasar.db"
     seed(db)
     with serve(db, open_interest=OI_RULE, listed=(FULL, HOLE)) as url:
@@ -199,10 +201,37 @@ def test_a_symbol_the_api_does_not_collect_is_not_collected_and_never_asked(tmp_
     assert states == {
         FULL: "ok",
         HOLE: "holes",
-        YOUNG: "not_collected",
-        UNRECOVERABLE: "not_collected",
-        NONE: "not_collected",
+        YOUNG: "frozen",  # not listed any more, its stored rows are still served
+        UNRECOVERABLE: "frozen",
+        NONE: "not_collected",  # not listed and no row: the API answers 404 unknown_series
     }
-    assert sorted(dict(parse_qsl(urlsplit(p).query))["symbol"] for p in asked) == sorted([FULL, HOLE])
-    assert body_of(snapshot)["open_interest"]["summary"]["not_collected"] == 3
+    assert sorted(dict(parse_qsl(urlsplit(p).query))["symbol"] for p in asked) == sorted(SYMBOLS)  # all are asked
+    summary = body_of(snapshot)["open_interest"]["summary"]
+    assert (summary["frozen"], summary["not_collected"], summary["unknown"], summary["total"]) == (2, 1, 0, 5)
     assert {s: v["state"] for s, v in symbols.items()} == dict.fromkeys(SYMBOLS, "ok")
+    frozen = symbols[YOUNG]["open_interest"]
+    assert frozen["reasons"] == [{"code": "frozen", "slots": 0, "runs": 0, "detail": ""}] and frozen["strip"] is None
+    assert frozen["newest_time_ms"] == NEWEST_EXPECTED and frozen["as_of_ms"] == AT
+    never = symbols[NONE]["open_interest"]
+    assert never["reasons"] == [{"code": "not_collected", "slots": 0, "runs": 0, "detail": ""}]
+
+
+def test_a_retired_series_whose_newest_row_is_old_is_frozen_not_unknown(tmp_path: Path) -> None:
+    """The runs after the newest row of a retired series are ``due`` / ``stale``: the answer must still validate."""
+    db = tmp_path / "quasar.db"
+    stopped_at = NEWEST_EXPECTED - 36 * TF_MS  # the last row of YOUNG: three hours before the newest expected slot
+    seed(db, young_stops_at=stopped_at)
+    with serve(db, open_interest=OI_RULE, listed=(FULL,)) as url:
+        raw = http_fetch(url)(
+            "/v1/open-interest/coverage?venue=binance-usdm&symbol=SOL/USDT:USDT&period=5m"
+            f"&start={S1}&end={open_interest_window(W).end}"
+        )
+        coverage = json.loads(raw.body)
+        snapshot = Overviewer(http_fetch(url)).get()
+
+    assert coverage["coverage"]["stale_slots"] + coverage["coverage"]["due_slots"] > 0  # the case under test
+    assert {run["state"] for run in coverage["runs"]} & {"due", "stale"}, coverage["runs"]
+    assert snapshot.status == 200
+    block = by_symbol(snapshot)[YOUNG]["open_interest"]
+    assert block["state"] == "frozen", block  # not `unknown`: the validator accepts a retired series' answer
+    assert block["newest_time_ms"] == stopped_at

@@ -87,7 +87,21 @@ def test_an_enabled_table_gives_the_rule_of_the_file() -> None:
 
 @pytest.mark.parametrize(
     ("count", "budget"),
-    [(10, 400), (150, 400), (300, 400), (600, 400), (10, 200), (600, 200), (10, 100), (36, 100), (37, 100), (432, 100)],
+    [
+        (10, 400),
+        (150, 400),
+        (300, 400),
+        (600, 400),
+        (10, 200),
+        (600, 200),
+        (10, 100),
+        (36, 100),
+        (37, 100),
+        (432, 100),
+        (522, 640),  # the shipped configuration (ADR-0003 A-7): c = 1
+        (563, 640),  # the largest S at c = 1
+        (564, 640),  # one more: c = 2
+    ],
 )
 def test_the_api_and_the_collector_derive_the_same_cadence(count: int, budget: int) -> None:
     settings = settings_for(count, budget)
@@ -137,12 +151,12 @@ def test_no_open_interest_symbols_when_open_interest_is_absent_or_disabled() -> 
 
 
 def test_a_lower_budget_raises_the_cadence_for_the_same_universe() -> None:
-    """S = 300: b = 400 -> steady 300, c = 2 (150 + 50 + 2); b = 200 -> steady 150, c = 4 (75 + 50 + 2; c = 3 needs 152)."""
+    """S = 300: b = 400 -> steady 375, c = 1 (300 + 50 + 2); b = 200 -> steady 175, c = 3 (100 + 50 + 2; c = 2 needs 202)."""
     high = rule_from_settings(settings_for(300, 400))
     low = rule_from_settings(settings_for(300, 200))
 
     assert high is not None and low is not None
-    assert (high.cadence, low.cadence) == (2, 4)
+    assert (high.cadence, low.cadence) == (1, 3)
 
 
 def test_a_universe_that_needs_a_cadence_above_twelve_never_reaches_the_api() -> None:

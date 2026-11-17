@@ -115,8 +115,27 @@ def test_c1_every_round_asks_all_symbols_with_three_period_ends(tmp_path: Path) 
         boundary = round_boundary(rig.lines_with("oi-round")[0])
         assert sorted(call.symbol for call in rig.source.hist_calls) == sorted(symbols_of(10))
         assert {(c.start_ms, c.end_ms) for c in rig.source.hist_calls} == {(boundary - 2 * STEP, boundary)}
-        assert rig.source.max_active <= 2  # MAX_IN_FLIGHT
         assert len(rig.source.time_calls) == 1
+        await rig.stop_and_wait()
+
+    run(scenario)
+
+
+def test_a_round_reaches_four_requests_in_flight_and_never_more(tmp_path: Path) -> None:
+    """Twelve symbols whose round requests hold their slot 480 ms: the round keeps four in flight (MAX_IN_FLIGHT)."""
+
+    async def scenario() -> None:
+        rig = await make_rig(tmp_path, symbols=symbols_of(12), recording=True)
+        rig.source.round_delay_ms = 480
+        rig.start()
+        for _ in range(100):
+            await rig.t.settle()
+            if rig.lines_with("oi-round"):
+                break
+            await rig.t.advance(100)
+        await rig.until_lines("oi-round", 1)
+        assert len(rig.source.hist_calls) == 12
+        assert rig.source.max_active == 4
         await rig.stop_and_wait()
 
     run(scenario)
@@ -124,7 +143,7 @@ def test_c1_every_round_asks_all_symbols_with_three_period_ends(tmp_path: Path) 
 
 def test_c3_every_symbol_is_asked_exactly_once_per_three_rounds(tmp_path: Path) -> None:
     async def scenario() -> None:
-        rig = await make_rig(tmp_path, symbols=symbols_of(600), budget_per_5min=400, recording=True)
+        rig = await make_rig(tmp_path, symbols=symbols_of(900), budget_per_5min=400, recording=True)
         assert rig.config.cadence == 3
         rig.start()
         await rig.until_lines("oi-round", 1)
@@ -134,11 +153,11 @@ def test_c3_every_symbol_is_asked_exactly_once_per_three_rounds(tmp_path: Path) 
         by_boundary: dict[int, list[str]] = {}
         for call in rig.source.hist_calls:
             by_boundary.setdefault(call.end_ms, []).append(call.symbol)
-        assert len(by_boundary) == 15 and all(len(s) == 200 for s in by_boundary.values())
+        assert len(by_boundary) == 15 and all(len(s) == 300 for s in by_boundary.values())
         ordered = [by_boundary[b] for b in sorted(by_boundary)]
         for start in range(0, 15, 3):  # any three consecutive rounds ask each symbol exactly once
             window = [symbol for symbols in ordered[start : start + 3] for symbol in symbols]
-            assert sorted(window) == sorted(symbols_of(600))
+            assert sorted(window) == sorted(symbols_of(900))
         assert {c.end_ms - c.start_ms for c in rig.source.hist_calls} == {6 * STEP}  # 2c + 1 = 7 period ends
         await rig.stop_and_wait()
 
@@ -387,7 +406,7 @@ def max_starts_in_any_window(starts: list[int]) -> int:
     return worst
 
 
-@pytest.mark.parametrize(("budget", "cadence"), [(400, 3), (200, 7)])
+@pytest.mark.parametrize(("budget", "cadence"), [(400, 2), (200, 5)])
 def test_no_five_minute_window_exceeds_the_round_cost_even_when_every_first_attempt_fails(
     tmp_path: Path, budget: int, cadence: int
 ) -> None:

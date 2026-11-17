@@ -6,6 +6,8 @@ import threading
 from collections.abc import Collection
 from typing import Any
 
+import pytest
+
 from tests.tools.symbol_overview import funding_helpers, oi_helpers
 from tests.tools.symbol_overview.detail_helpers import (
     Route,
@@ -19,10 +21,12 @@ from tests.tools.symbol_overview.detail_helpers import (
 )
 from tests.tools.symbol_overview.fake_api import FakeApi, FakeReply
 from tests.tools.symbol_overview.helpers import SYMBOL, T0, instrument
-from tools.symbol_overview.detail import detail_windows
+from tools.symbol_overview import detail_refresh
+from tools.symbol_overview.detail import detail_windows, part_frozen, part_not_collected
 from tools.symbol_overview.detail_refresh import DetailAnswer, Detailer
-from tools.symbol_overview.fetch import http_fetch
+from tools.symbol_overview.fetch import RawResponse, TransportError, http_fetch
 from tools.symbol_overview.model import TF_MS, InstrumentRow
+from tools.symbol_overview.window import open_interest_window, window_for
 
 W24 = detail_windows(T0, "24h")
 W30 = detail_windows(T0, "30d")
@@ -227,12 +231,105 @@ def test_unknown_series_of_open_interest_and_funding_is_empty_not_an_error() -> 
     assert doc["candles"]["status"] == "ok"
 
 
-def test_an_explicit_null_period_is_not_collected_and_makes_no_open_interest_call() -> None:
-    unlisted = dataclasses.replace(instrument(newest=NEWEST), open_interest_period=None, open_interest_known=True)
-    with FakeApi(routes(instrument_rows=[unlisted])) as api:
+OI_COVERAGE = "/v1/open-interest/coverage"
+OVERVIEW_OI_WINDOW = open_interest_window(window_for(T0))
+
+
+def null_period_routes(coverage: Route) -> dict[str, Route]:
+    """An API that lists the series with an explicit null ``open_interest_period`` and answers the coverage call so."""
+    retired = dataclasses.replace(instrument(newest=NEWEST), open_interest_period=None, open_interest_known=True)
+    return routes(instrument_rows=[retired]) | {OI_COVERAGE: coverage}
+
+
+def test_an_explicit_null_period_with_a_coverage_answer_is_frozen_over_the_overview_window() -> None:
+    newest = OVERVIEW_OI_WINDOW.end - 10 * TF_MS
+    coverage = lambda query: oi_helpers.json_reply(oi_helpers.default_open_interest_doc(query))
+    with FakeApi(null_period_routes(coverage)) as api:
         status, doc = get(api)
-    assert status == 200 and doc["open_interest"] == {"status": "not_collected", "code": "", "detail": ""}
+    assert status == 200
+    assert doc["open_interest"] == part_frozen(newest, T0 + 1000)
+    assert doc["open_interest"] == {
+        "status": "frozen",
+        "code": "",
+        "detail": "",
+        "newest_ms": newest,
+        "as_of_ms": T0 + 1000,
+    }
+    assert api.count(OI_COVERAGE) == 1 and api.count("/v1/open-interest") == 0  # one request, no row page
+    asked = next(q for path, q in zip(api.requests, api.queries, strict=True) if path.startswith(OI_COVERAGE))
+    assert (int(asked["start"]), int(asked["end"])) == (OVERVIEW_OI_WINDOW.start, OVERVIEW_OI_WINDOW.end)
+    assert (OVERVIEW_OI_WINDOW.end - OVERVIEW_OI_WINDOW.start) // TF_MS == 8640
+    assert doc["candles"]["status"] == "ok" and doc["funding_rate"]["status"] == "ok"
+
+
+def test_an_explicit_null_period_with_unknown_series_is_not_collected() -> None:
+    with FakeApi(null_period_routes(lambda query: api_error(404, "unknown_series"))) as api:
+        status, doc = get(api)
+    assert status == 200 and doc["open_interest"] == part_not_collected()
+    assert api.count(OI_COVERAGE) == 1 and api.count("/v1/open-interest") == 0
+    assert doc["candles"]["status"] == "ok" and doc["funding_rate"]["status"] == "ok"
+
+
+def test_an_explicit_null_period_whose_coverage_call_fails_is_an_error_never_not_collected_or_ok() -> None:
+    failures: dict[str, tuple[Route, tuple[str, str]]] = {
+        "5xx": (lambda query: api_error(500, "internal_error"), ("api_error", "internal_error")),
+        "malformed body": (lambda query: oi_helpers.json_reply({"not": "an answer"}), ("schema", "")),
+        # only a 404 with ``unknown_series`` is "never stored": another 404 code or a 400 is a failure
+        "404 another code": (lambda query: api_error(404, "unsupported_series"), ("api_error", "unsupported_series")),
+        "400": (lambda query: api_error(400, "invalid_parameter"), ("api_error", "invalid_parameter")),
+    }
+    for name, (route, expected) in failures.items():
+        with FakeApi(null_period_routes(route)) as api:
+            status, doc = get(api)
+        assert status == 200, name
+        assert doc["open_interest"] == {"status": "error", "code": expected[0], "detail": expected[1]}, name
+        assert api.count(OI_COVERAGE) == 1 and api.count("/v1/open-interest") == 0, name
+        assert doc["candles"]["status"] == "ok" and doc["funding_rate"]["status"] == "ok", name
+
+
+def test_an_explicit_null_period_whose_coverage_call_has_a_transport_error_is_an_error() -> None:
+    with FakeApi(null_period_routes(lambda query: api_error(500, "unused"))) as api:
+        real = http_fetch(api.url)
+
+        def fetch(path: str) -> RawResponse:
+            if path.startswith(OI_COVERAGE):
+                raise TransportError("timeout")
+            return real(path)
+
+        answer = Detailer(fetch).get(SYMBOL, "binance-usdm", "5m", "24h")
+    doc = json.loads(answer.body)
+    assert answer.status == 200
+    assert doc["open_interest"] == {"status": "error", "code": "transport", "detail": "timeout"}
     assert api.count("/v1/open-interest") == 0
+
+
+def test_an_explicit_null_period_past_the_deadline_is_an_error_never_not_collected() -> None:
+    clock = Clock()
+    table = null_period_routes(lambda query: api_error(404, "unknown_series"))
+    listed = table["/v1/instruments"]
+
+    def slow_instruments(query: dict[str, str]) -> FakeReply:
+        clock.now = 100.0  # the instruments call "took" 100 s: every part starts past the deadline
+        return listed(query)
+
+    with FakeApi(table | {"/v1/instruments": slow_instruments}) as api:
+        status, doc = get(api, deadline_s=30.0, monotonic=clock)
+    assert status == 200
+    assert doc["open_interest"] == {"status": "error", "code": "deadline", "detail": ""}
+    assert doc["open_interest"] != part_not_collected()
+    assert api.count(OI_COVERAGE) == 0 and api.count("/v1/open-interest") == 0  # no call after the deadline
+
+
+def test_an_explicit_null_period_whose_window_cannot_be_computed_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_window(window: Any) -> Any:
+        raise ValueError("the window would start before the valid time range")
+
+    monkeypatch.setattr(detail_refresh, "open_interest_window", no_window)
+    with FakeApi(null_period_routes(lambda query: api_error(404, "unknown_series"))) as api:
+        status, doc = get(api)
+    assert status == 200
+    assert doc["open_interest"] == {"status": "error", "code": "schema", "detail": "window"}
+    assert api.count(OI_COVERAGE) == 0 and api.count("/v1/open-interest") == 0  # no call without a window
     assert doc["candles"]["status"] == "ok" and doc["funding_rate"]["status"] == "ok"
 
 

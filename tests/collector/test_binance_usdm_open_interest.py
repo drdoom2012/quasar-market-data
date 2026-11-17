@@ -384,21 +384,21 @@ def test_a_missing_fapi_data_url_is_a_source_error(urls: object) -> None:
     run(scenario)
 
 
-def test_at_most_two_requests_are_in_flight_time_included() -> None:
+def test_at_most_four_requests_are_in_flight_time_included() -> None:
     async def scenario() -> None:
         rig = Rig()
         source = await rig.open()
-        assert MAX_IN_FLIGHT == 2
+        assert MAX_IN_FLIGHT == 4
         rig.exchange.hold = True
         tasks = [asyncio.create_task(hist(source)) for _ in range(4)] + [
             asyncio.create_task(source.fetch_server_time())
         ]
         await rig.t.settle()
-        assert rig.exchange.in_flight == 2
+        assert rig.exchange.in_flight == 4
         rig.exchange.hold = False
         rig.exchange.release.set()
         await asyncio.gather(*tasks)
-        assert rig.exchange.peak == 2
+        assert rig.exchange.peak == 4
         assert rig.exchange.called("hist") + rig.exchange.called("time") == 5
 
     run(scenario)
@@ -409,7 +409,7 @@ def test_a_cancelled_call_releases_its_in_flight_slot() -> None:
         rig = Rig()
         source = await rig.open()
         rig.exchange.hold = True
-        stuck = [asyncio.create_task(hist(source)) for _ in range(2)]
+        stuck = [asyncio.create_task(hist(source)) for _ in range(MAX_IN_FLIGHT)]
         await rig.t.settle()
         for task in stuck:
             task.cancel()
@@ -687,7 +687,7 @@ def test_a_call_that_waited_for_an_in_flight_slot_sends_nothing_after_a_429_or_4
         source = await rig.open()
         rig.exchange.hold = True
         rig.exchange.errors = [ddos(status)]
-        running = [asyncio.create_task(hist(source)) for _ in range(2)]
+        running = [asyncio.create_task(hist(source)) for _ in range(4)]
         await rig.t.settle()
         waiting = asyncio.create_task(hist(source))  # waits for an in-flight slot
         await rig.t.settle()
@@ -695,8 +695,8 @@ def test_a_call_that_waited_for_an_in_flight_slot_sends_nothing_after_a_429_or_4
         rig.exchange.release.set()
         results = await asyncio.gather(*running, waiting, return_exceptions=True)
         assert all(isinstance(result, (ExtensionPaused, ExtensionStopped, list)) for result in results)
-        assert isinstance(results[2], (ExtensionPaused, ExtensionStopped))
-        assert rig.exchange.called("hist") == 2
+        assert isinstance(results[4], (ExtensionPaused, ExtensionStopped))
+        assert rig.exchange.called("hist") == 4
 
     run(scenario)
 

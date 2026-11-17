@@ -32,6 +32,7 @@ const DETAIL_TEXT = {
   nothingStored: "nothing stored yet",
   notEnabled: "not enabled in this deployment",
   notCollected: "not collected",  // ADR-0003 A-6: the API lists the symbol with open_interest_period null
+  frozen: (newestMs, asOfMs) => `not collected any more; stored history ends at ${fmt(newestMs)}, ${ageText(asOfMs - newestMs)} ago`,  // ADR-0003 A-7: null period, rows stored
   noSettlement: "no settlement stored in the last 7 days",  // an empty or unverified window does not say none occurred
   specialNotPlotted: (n) => `${n} ${n === 1 ? "special settlement" : "special settlements"} in this range ${n === 1 ? "is" : "are"} not plotted`,
   fetched: (s) => `answer is up to 60 s old; fetched ${s} s ago`,
@@ -189,6 +190,7 @@ function partMessage(part, hasRows, newestMs) {
   if (part.status === "empty") return DETAIL_TEXT.nothingStored;
   if (part.status === "disabled") return DETAIL_TEXT.notEnabled;
   if (part.status === "not_collected") return DETAIL_TEXT.notCollected;
+  if (part.status === "frozen") return DETAIL_TEXT.frozen(part.newest_ms, part.as_of_ms);
   if (part.status === "error") return `cannot be loaded (${part.code}${part.detail ? ": " + part.detail : ""})`;
   if (part.status !== "ok") return "cannot be shown";
   if (hasRows) return null;
@@ -473,7 +475,7 @@ function detailDrawBody(row) {
       q.state === null ? el("span", { class: "dash" }, "–") : detailTag(q.state),
       el("span", { class: "note", title: q.lines.join("\n") }, q.lines.join(" · ")))));
 
-  const oiShown = oiStateOf(row, status) !== null && oiStateOf(row, status) !== "not_collected";  // nothing is collected, so no bar
+  const oiShown = oiStateOf(row, status) !== null && !["not_collected", "frozen"].includes(oiStateOf(row, status));  // nothing is collected (any more), so no bar
   const oiCoverage = !oiShown ? null : openInterestCoverage(row.open_interest, data.open_interest && data.open_interest.window);
   const bar = (label, share, note) => {
     const track = el("span", { class: "track" });

@@ -133,11 +133,11 @@ def test_the_rule_echoes_what_the_states_were_computed_with(tmp_path: Path) -> N
     }
 
 
-@pytest.mark.parametrize(("budget", "symbols", "cadence"), [(100, 10, 1), (200, 300, 4), (400, 300, 2)])
+@pytest.mark.parametrize(("budget", "symbols", "cadence"), [(100, 10, 1), (200, 300, 3), (400, 300, 1), (640, 522, 1)])
 def test_the_rule_in_the_body_is_the_one_derived_from_the_file(
     tmp_path: Path, budget: int, symbols: int, cadence: int
 ) -> None:
-    """P-15: the API and the Collector derive the same ``c`` from the same file (b = 100, 200, 400)."""
+    """P-15: the API and the Collector derive the same ``c`` from the same file (b = 100, 200, 400, 640)."""
     text = config_text(symbols=tuple(f"C{i:04d}/USDT:USDT" for i in range(symbols))) + (
         '\n[open_interest]\nenabled = true\nperiod = "5m"\npublication_delay_ms = 15000\n'
         f'round_offset_ms = 200000\nbudget_per_5min = {budget}\nsymbols = "all"\nbackfill_days = 29\n'

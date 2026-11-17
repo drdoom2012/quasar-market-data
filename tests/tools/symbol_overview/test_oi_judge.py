@@ -22,6 +22,7 @@ from tools.symbol_overview.judge import (
     OiPart,
     build_overview,
     judge_open_interest,
+    judge_open_interest_frozen,
     judge_open_interest_not_collected,
     open_interest_summary,
 )
@@ -220,17 +221,18 @@ def report_with(state: str) -> OiReport:
 
 
 def test_summary_counts_each_symbol_once_by_headline() -> None:
-    states = ("ok", "ok", "holes", "stale", "no_data", "unknown", "behind", "conflict", "not_collected")
+    states = ("ok", "ok", "holes", "stale", "no_data", "unknown", "behind", "conflict", "frozen", "not_collected")
     reports = [report_with(s) for s in states]
 
     assert open_interest_summary(reports) == {
-        "total": 9,
+        "total": 10,
         "no_data": 1,
         "unknown": 1,
         "stale": 1,
         "conflict": 1,
         "holes": 1,
         "behind": 1,
+        "frozen": 1,
         "ok": 2,
         "not_collected": 1,
     }
@@ -238,7 +240,19 @@ def test_summary_counts_each_symbol_once_by_headline() -> None:
 
 def test_summary_has_every_state_key_with_zero() -> None:
     assert open_interest_summary([]) == {"total": 0, **dict.fromkeys(OI_STATE_ORDER, 0)}
-    assert OI_STATE_ORDER == (*STATE_ORDER, "not_collected")  # the candle order is unchanged; one key is added
+    # the candle order is unchanged; `frozen` sits between `behind` and `ok`, `not_collected` last (ADR-0003 A-6, A-7)
+    assert OI_STATE_ORDER == (
+        "no_data",
+        "unknown",
+        "stale",
+        "conflict",
+        "holes",
+        "behind",
+        "frozen",
+        "ok",
+        "not_collected",
+    )
+    assert tuple(s for s in OI_STATE_ORDER if s not in ("frozen", "not_collected")) == STATE_ORDER
     assert "unrecoverable" not in open_interest_summary([])  # option C: no tile
 
 
@@ -404,3 +418,28 @@ def test_the_summary_counts_not_collected_and_the_candle_summary_keys_do_not_cha
     assert "not_collected" not in body["summary"]
     assert body["symbols"][1]["open_interest"]["state"] == "not_collected"
     assert [s["state"] for s in body["symbols"]] == ["ok", "ok"]
+
+
+# --- frozen (ADR-0003 A-7, design 2.7) ---------------------------------------------------------------------------------
+
+
+def test_a_frozen_symbol_has_its_own_state_and_the_summary_counts_it() -> None:
+    coverage = coverage_of(doc_from_states(oldest=O, newest=N))
+    frozen = judge_open_interest_frozen(coverage)
+
+    assert frozen.state == "frozen"
+    assert codes(frozen) == ["frozen"]
+    assert (frozen.reasons[0].slots, frozen.reasons[0].runs) == (0, 0)
+    assert (frozen.newest_time_ms, frozen.as_of_ms) == (coverage.newest_time_ms, coverage.as_of_ms)
+    assert frozen.strip is None
+
+    stored = judged(doc_from_states(oldest=O, newest=N))
+    body = overview(enabled_part(stored, frozen), [candle_report(), candle_report()])
+    summary = body["open_interest"]["summary"]
+    assert (summary["frozen"], summary["ok"]) == (1, 1)
+    assert summary["total"] == sum(v for k, v in summary.items() if k != "total") == 2
+    assert list(summary) == ["total", *OI_STATE_ORDER]
+    assert list(body["summary"]) == ["total", *STATE_ORDER]  # the candle summary's keys do not change
+    assert "frozen" not in body["summary"]
+    assert body["symbols"][1]["open_interest"]["state"] == "frozen"
+    assert body["symbols"][1]["open_interest"]["newest_time_ms"] == coverage.newest_time_ms

@@ -11,15 +11,17 @@ Isolation from candle collection (P-9). ``open`` creates a new ``binanceusdm`` c
 ``fapiPublicGetTime`` through the same client) are counted in the same budget.
 
 Every request, history or time, passes the same steps: ``pause.check()`` (a 429 pause or a 418 stop), one of at
-most ``MAX_IN_FLIGHT`` slots, ``budget.acquire()`` (sliding window of starts), ``pause.check()`` again (a call that
-waited while another got a 429/418 sends nothing), the CCXT call. The slot is taken before the budget so a call
-waiting for a slot does not use up budget it cannot yet spend. CCXT's own throttle (``enableRateLimit``,
-``rateLimit`` 50 ms) may still delay the network send after the grant; that only spaces requests further apart.
+most ``MAX_IN_FLIGHT`` slots (four, ADR-0003 A-7), ``budget.acquire()`` (sliding window of starts), ``pause.check()``
+again (a call that waited while another got a 429/418 sends nothing), the CCXT call. The slot is taken before the
+budget so a call waiting for a slot does not use up budget it cannot yet spend. CCXT's own throttle
+(``enableRateLimit``, ``rateLimit`` 50 ms) may still delay the network send after the grant; that only spaces
+requests further apart.
 
 Share one source (one pause, one budget, one in-flight limit of ``MAX_IN_FLIGHT``) between everything that asks
-for open interest in a process: the limit belongs to the instance, so two sources would allow four requests in
-flight. The budget is a plain FIFO; "rounds pre-empt backfill" (P-15, OI-4) is OI-4 work on top of it. ``ExtensionPaused``
-carries ``remaining_ms`` and ``until_monotonic_ns`` (the pause's monotonic clock) so a caller can schedule around it.
+for open interest in a process: the limit belongs to the instance, so two sources would allow eight requests in
+flight. The budget is a plain FIFO; "rounds pre-empt backfill" (P-15, OI-4) is OI-4 work on top of it.
+``ExtensionPaused`` carries ``remaining_ms`` and ``until_monotonic_ns`` (the pause's monotonic clock) so a caller can
+schedule around it.
 
 Request rules (P-5) are checked by ``validate_open_interest_request`` before any budget use or request: both
 bounds aligned, at most 500 period ends including both bounds, no start older than the 29-day horizon before
@@ -31,8 +33,8 @@ caller plans pages); ``limit`` is exactly the number of period ends, so Binance 
 message ``"<id> <status> <reason> <body>"``; ``RateLimitExceeded`` is a different class (body code -1003). A
 message starting ``"<id> 418 "`` is a ban. Any other ``DDoSProtection`` or ``RateLimitExceeded`` is a pause (fail
 closed: stop asking); only a message starting ``"<id> 429 "`` reads ``Retry-After`` from
-``exchange.last_response_headers`` (case-insensitive, a base-10 integer of seconds, otherwise 0). With two
-requests in flight that header may belong to the other response; the pause never goes below 300 s. A 429 or 418
+``exchange.last_response_headers`` (case-insensitive, a base-10 integer of seconds, otherwise 0). With four
+requests in flight that header may belong to another response; the pause never goes below 300 s. A 429 or 418
 on the time request counts too: it is the same IP limit. ``BinanceUsdmSource.fetch_server_time`` wraps CCXT errors
 in ``SourceError``, so the original is read from ``__cause__``. ``-1130`` is a ``BadRequest`` and an ordinary
 ``SourceError``.
@@ -63,7 +65,7 @@ from quasar_market_data.domain.open_interest_request import OpenInterestRequestE
 from quasar_market_data.domain.server_time import ServerTimeObservation
 from quasar_market_data.domain.timeframe import Timeframe
 
-MAX_IN_FLIGHT: Final = 2
+MAX_IN_FLIGHT: Final = 4
 DEFAULT_BUDGET_PER_5MIN: Final = 400  # ADR-0003 P-10 default; OI-4 reads it from the configuration
 
 _PERIOD: Final = Timeframe("5m")

@@ -47,6 +47,7 @@ def test_every_state_has_a_loudness_and_only_ok_is_ok() -> None:
 
     # `not_collected` (ADR-0003 A-6) is not a problem either: open interest the API does not collect
     assert [s for s, level in levels.items() if level == "ok"] == ["ok", "not_collected"]
+    assert levels["frozen"] == "warn"  # ADR-0003 A-7: a series that is no longer collected is a warning
     assert set(levels.values()) <= {"ok", "warn", "bad"}
 
 

@@ -1,14 +1,14 @@
-"""Open interest request cadence, budget shares and round assignment (ADR-0003 P-10, amendment A-6).
+"""Open interest request cadence, budget shares and round assignment (ADR-0003 P-10, amendments A-6, A-7).
 
 Each configured symbol is asked every ``c`` periods. ``c`` is not configured: it is derived from the
 symbol count ``S`` and the configured budget ``b`` (request starts per 5 minutes) by
 ``open_interest_cadence``. The Collector and the API both derive it from this function and the same
 configuration, so they agree.
 
-``steady(b) = floor(3b / 4)``. A round asks ``n = ceil(S / c)`` symbols and hands out at most
+``steady(b) = b - BACKFILL_FLOOR = b - 25``. A round asks ``n = ceil(S / c)`` symbols and hands out at most
 ``retry_reserve(n) = min(RETRY_RESERVE, n)`` retries, shared by the whole round, plus two server-time calls:
 ``round_cost(S, c) = n + retry_reserve(n) + 2``. ``c(S, b)`` is the smallest ``c >= 1`` with
-``round_cost(S, c) <= steady(b)``. The rest of ``b``, at least ``b - steady(b)``, is the backfill share.
+``round_cost(S, c) <= steady(b)``. The rest of ``b``, at least ``BACKFILL_FLOOR`` (25), is the backfill share.
 ``c`` above ``MAX_CADENCE`` is refused (fail closed).
 
 Integer arithmetic only.
@@ -22,12 +22,14 @@ from quasar_market_data.domain.timeframe import Timeframe
 from quasar_market_data.domain.timestamps import ensure_timestamp_ms
 
 MIN_BUDGET_PER_5MIN: Final = 100
-MAX_BUDGET_PER_5MIN: Final = 400
+MAX_BUDGET_PER_5MIN: Final = 700
+# Request starts per 5 minutes always left to the backfill: the budget minus this is the steady budget of the rounds.
+BACKFILL_FLOOR: Final = 25
 MAX_CADENCE: Final = 12
 RETRY_RESERVE: Final = 50
-# Request slots a round keeps in flight. The Collector's ``MAX_IN_FLIGHT`` must equal it; a test pins that, because
-# the domain does not import the Collector.
-ROUND_IN_FLIGHT: Final = 2
+# Request slots a round keeps in flight: four (ADR-0003 A-7; two before). The Collector's ``MAX_IN_FLIGHT`` must
+# equal it; a test pins that, because the domain does not import the Collector.
+ROUND_IN_FLIGHT: Final = 4
 PACE_MS_PER_REQUEST: Final = 600
 
 
@@ -46,11 +48,11 @@ def _ensure_int(value: int, name: str) -> int:
 
 
 def steady_budget(budget_per_5min: int) -> int:
-    """Request starts per 5 minutes available to rounds, retries and server time: ``floor(3b / 4)``."""
+    """Request starts per 5 minutes available to rounds, retries and server time: ``b - BACKFILL_FLOOR``."""
     budget = _ensure_int(budget_per_5min, "budget_per_5min")
     if not MIN_BUDGET_PER_5MIN <= budget <= MAX_BUDGET_PER_5MIN:
         raise ValueError(f"budget_per_5min must be within [{MIN_BUDGET_PER_5MIN}, {MAX_BUDGET_PER_5MIN}], got {budget}")
-    return budget * 3 // 4
+    return budget - BACKFILL_FLOOR
 
 
 def retry_reserve(round_size: int) -> int:
@@ -79,7 +81,10 @@ def largest_symbol_count(budget_per_5min: int) -> int:
 
 
 def pace_limit_ms(round_size: int) -> int:
-    """Span above which a round counts as slow: ``ceil(n / ROUND_IN_FLIGHT)`` requests of 600 ms each."""
+    """Span above which a round counts as slow: ``ceil(n / ROUND_IN_FLIGHT)`` requests of 600 ms on four slots.
+
+    78 600 ms at ``n = 522``, 30 000 ms at ``n = 200``.
+    """
     size = _ensure_int(round_size, "round_size")
     if size < 1:
         raise ValueError(f"round_size must be >= 1, got {size}")

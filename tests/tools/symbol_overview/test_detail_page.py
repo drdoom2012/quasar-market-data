@@ -690,3 +690,22 @@ def test_open_interest_that_is_not_collected_says_so_in_the_cards_the_pane_and_t
         "not an open interest symbol of the API's configuration, so it is not collected"
     ]
     assert call("stateText('not_collected')") == "not collected"
+
+
+@needs_node
+def test_open_interest_that_is_frozen_says_so_in_the_cards_the_pane_and_the_quality_row() -> None:
+    newest, as_of = T0 - 3 * 3_600_000 - 1_200_000, T0
+    part = {"status": "frozen", "code": "", "detail": "", "newest_ms": newest, "as_of_ms": as_of}
+    sentence = f"not collected any more; stored history ends at {call(f'fmt({newest})')}, 3 h 20 min ago"
+    cards = call(f"kpiModel({js(detail_doc(open_interest=part))})")
+    assert cards["openInterest"] == {"status": "frozen", "head": None, "lines": [sentence]}
+    assert call(f"paneModel({js(part)})") == {"draw": False, "text": sentence}
+    assert call(f"paneModel({js({**part, 'rows': [{'t': newest}]})})") == {
+        "draw": False,
+        "text": sentence,
+    }  # draws nothing
+    frozen = {**oi_block("frozen"), "reasons": [reason("frozen", 0, 0)], "newest_time_ms": newest, "as_of_ms": as_of}
+    quality = rows_of(call(f"qualityRows({js(series(open_interest=frozen))}, 'enabled', 'enabled', null)"))
+    assert quality["openInterest"]["state"] == "frozen"
+    assert quality["openInterest"]["lines"][0].startswith("not collected any more; stored history ends at ")
+    assert call("stateText('frozen')") == "frozen"

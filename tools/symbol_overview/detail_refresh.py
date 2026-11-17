@@ -24,6 +24,7 @@ from tools.symbol_overview.detail import (
     part_disabled,
     part_empty,
     part_error,
+    part_frozen,
     part_not_collected,
     part_ok,
 )
@@ -38,6 +39,7 @@ from tools.symbol_overview.fetch import (
     TransportError,
     candles_path,
     funding_rows_path,
+    open_interest_path,
     open_interest_rows_path,
 )
 from tools.symbol_overview.judge import page_error
@@ -47,15 +49,20 @@ from tools.symbol_overview.model import (
     TF_MS,
     TIMEFRAME,
     VENUE,
+    Health,
     InstrumentRow,
     Invalid,
+    OiCoverage,
+    OiHealth,
 )
 from tools.symbol_overview.validate import (
     funding_health,
     health_result,
     instruments_result,
+    open_interest_coverage_result,
     open_interest_health,
 )
+from tools.symbol_overview.window import open_interest_window, window_for
 
 _UNKNOWN_SERIES = Invalid("api_error", "unknown_series")
 _FAILURE_TTL_S = 5.0  # a failed or partly failed detail is kept only briefly: a retry should reach the API soon
@@ -195,7 +202,7 @@ class Detailer:
         funding_state = funding_health(health_raw.status, health_raw.content_type, health_raw.body, health=health)
         with ThreadPoolExecutor(max_workers=3) as pool:
             candles = pool.submit(self._candles, instrument, windows, started)
-            interest = pool.submit(self._open_interest, instrument, windows, started, oi_health)
+            interest = pool.submit(self._open_interest, instrument, windows, started, health, oi_health)
             funding = pool.submit(self._funding, instrument, windows, started, funding_state)
             parts = (candles.result(), interest.result(), funding.result())
         document = build_detail(
@@ -261,14 +268,15 @@ class Detailer:
         instrument: InstrumentRow,
         windows: DetailWindows,
         started: float,
-        health: object,
+        candle_health: Health,
+        health: OiHealth | Invalid | None,
     ) -> dict[str, object]:
         if health is None:
             return part_disabled()
         if isinstance(health, Invalid):
             return part_error(health)
-        if instrument.open_interest_not_collected:  # ADR-0003 A-6: an explicit null period, no call is made
-            return part_not_collected()
+        if instrument.open_interest_not_collected:  # ADR-0003 A-6 and A-7: an explicit null period
+            return self._retired_open_interest(instrument, started, candle_health, health)
         window = windows.open_interest
         pages = self._read_pages(
             started, window.start, window.end, open_interest_rows_path, open_interest_page_result, instrument
@@ -284,6 +292,38 @@ class Detailer:
             oldest_ms=pages[-1].oldest_ms,
             newest_ms=pages[-1].newest_ms,
         )
+
+    def _retired_open_interest(
+        self, instrument: InstrumentRow, started: float, candle_health: Health, health: OiHealth
+    ) -> dict[str, object]:
+        """A series listed with a null period (ADR-0003 A-7): are rows stored, or was it never collected?
+
+        One coverage call over the overview's own window (the validator accepts no other). Rows stored: ``frozen``,
+        and the detail shows none of them. Nothing stored: ``not_collected``. Any failure is an error, never either.
+        """
+        if self._monotonic() - started > self._deadline_s:
+            return part_error(Invalid("deadline"))
+        try:
+            window = open_interest_window(window_for(candle_health.as_of_ms))
+        except ValueError:
+            return part_error(Invalid("schema", "window"))
+        raw = self._call(open_interest_path(instrument, window))
+        outcome = (
+            raw
+            if isinstance(raw, Invalid)
+            else open_interest_coverage_result(
+                raw.status,
+                raw.content_type,
+                raw.body,
+                instrument=instrument,
+                oi_window=window,
+                health=candle_health,
+                oi_health=health,
+            )
+        )
+        if isinstance(outcome, OiCoverage):
+            return part_frozen(outcome.newest_time_ms, outcome.as_of_ms)
+        return part_not_collected() if outcome == _UNKNOWN_SERIES else part_error(outcome)
 
     def _funding(
         self,

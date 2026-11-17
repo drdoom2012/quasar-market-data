@@ -25,6 +25,7 @@ from tools.symbol_overview.judge import (
     judge_funding,
     judge_funding_failure,
     judge_open_interest,
+    judge_open_interest_frozen,
     judge_open_interest_not_collected,
     judge_symbol,
     page_error,
@@ -38,6 +39,7 @@ from tools.symbol_overview.model import (
     Health,
     InstrumentRow,
     Invalid,
+    OiCoverage,
     OiHealth,
     OiReport,
     SymbolReport,
@@ -208,8 +210,6 @@ class Overviewer:
         def one(instrument: InstrumentRow) -> OiReport:
             if instrument.venue != VENUE or instrument.timeframe != TIMEFRAME:
                 return judge_open_interest(instrument, Invalid("schema", "unsupported_series"), oi_window)
-            if instrument.open_interest_not_collected:  # ADR-0003 A-6: an explicit null period, no call is made
-                return judge_open_interest_not_collected()
             if self._monotonic() - started > self._deadline_s:
                 deadline_hit.set()
                 not_asked.append(instrument.symbol)
@@ -228,6 +228,11 @@ class Overviewer:
                     oi_health=oi_health,
                 )
             )
+            if instrument.open_interest_not_collected:  # an explicit null period (ADR-0003 A-6), asked like any symbol
+                if isinstance(outcome, OiCoverage):  # rows are stored for a series no longer collected (A-7)
+                    return judge_open_interest_frozen(outcome)
+                if outcome == Invalid("api_error", "unknown_series"):  # nothing stored: never collected
+                    return judge_open_interest_not_collected()
             return judge_open_interest(instrument, outcome, oi_window)  # the runs are dropped here
 
         with ThreadPoolExecutor(max_workers=self._concurrency) as pool:
