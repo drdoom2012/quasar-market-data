@@ -7,6 +7,10 @@ per series, both on the primary key ``(venue, symbol, timeframe, open_time_ms)``
 series and not on the number of rows in each (a ``GROUP BY`` would scan every row; a recursive-CTE skip scan was
 measured as quadratic).
 
+Per candle series one more probe, ``LIMIT 1`` on the conflict index ``candle_conflicts_slot`` ``(venue, symbol, timeframe,
+open_time_ms)``: a conflict record whose slot is newer than the cut-off makes the series ``conflicted`` (contract 6.2.3,
+CR-6), so the work is still independent of the rows per series.
+
 Open interest (contract 6.5.8) is read in the same snapshot, the same way: a series is a ``(venue, symbol, period)``
 with a row in ``open_interest``; per series one next-series seek, one ``MAX`` seek and one ``LIMIT 1`` probe of the
 conflict index ``(venue, symbol, period, time_ms)`` for a conflict newer than the cut-off.
@@ -31,6 +35,9 @@ _NEXT_SERIES = (
     " ORDER BY venue, symbol, timeframe, open_time_ms LIMIT 1"
 )
 _NEWEST = "SELECT MAX(open_time_ms) FROM candles WHERE venue = ? AND symbol = ? AND timeframe = ?"
+_CANDLE_CONFLICT_PROBE = (
+    "SELECT 1 FROM candle_conflicts WHERE venue = ? AND symbol = ? AND timeframe = ? AND open_time_ms > ? LIMIT 1"
+)
 _BEFORE_ALL_ROWS = ("", "", "", -1)  # sorts before every row: the empty string is the smallest text, -1 below any time
 _NEXT_OI_SERIES = (
     "SELECT venue, symbol, period FROM open_interest"
@@ -59,6 +66,7 @@ class StoredSeries:
     symbol: str
     timeframe: str
     newest_open_time_ms: int
+    conflicted: bool = False  # a conflict record newer than the cut-off (contract 6.2.3, CR-6)
 
 
 @dataclass(frozen=True)
@@ -145,10 +153,10 @@ def _with_readability[T](
 
 
 def read_stored_series_with_readability(
-    conn: sqlite3.Connection, as_of_ms: int
+    conn: sqlite3.Connection, as_of_ms: int, candle_conflicts_after_ms: int
 ) -> tuple[tuple[StoredSeries, ...], ReadabilityFacts]:
     """``read_stored_series`` and the readability facts in ONE snapshot."""
-    return _with_readability(conn, as_of_ms, _walk_candle_series)
+    return _with_readability(conn, as_of_ms, lambda c: _walk_candle_series(c, candle_conflicts_after_ms))
 
 
 def read_ingest_snapshot_with_readability(
@@ -156,18 +164,25 @@ def read_ingest_snapshot_with_readability(
 ) -> tuple[tuple[tuple[StoredSeries, ...], OpenInterestFacts], ReadabilityFacts]:
     """``read_ingest_snapshot`` and the readability facts in ONE snapshot."""
     return _with_readability(
-        conn, as_of_ms, lambda c: (_walk_candle_series(c), _walk_open_interest_series(c, conflicts_after_ms))
+        conn,
+        as_of_ms,
+        lambda c: (_walk_candle_series(c, conflicts_after_ms), _walk_open_interest_series(c, conflicts_after_ms)),
     )
 
 
 def read_ingest_extensions_with_readability(
-    conn: sqlite3.Connection, oi_conflicts_after_ms: int | None, funding_conflicts_after_ms: int, as_of_ms: int
+    conn: sqlite3.Connection,
+    oi_conflicts_after_ms: int | None,
+    funding_conflicts_after_ms: int,
+    as_of_ms: int,
+    candle_conflicts_after_ms: int,
 ) -> tuple[IngestSnapshot, ReadabilityFacts]:
     """``read_ingest_extensions`` and the readability facts in ONE snapshot."""
 
     def walk(c: sqlite3.Connection) -> IngestSnapshot:
         oi = None if oi_conflicts_after_ms is None else _walk_open_interest_series(c, oi_conflicts_after_ms)
-        return IngestSnapshot(_walk_candle_series(c), oi, _walk_funding_series(c, funding_conflicts_after_ms))
+        candles = _walk_candle_series(c, candle_conflicts_after_ms)
+        return IngestSnapshot(candles, oi, _walk_funding_series(c, funding_conflicts_after_ms))
 
     return _with_readability(conn, as_of_ms, walk)
 
@@ -182,12 +197,13 @@ def check_ready(conn: sqlite3.Connection) -> int:
         _rollback(conn)
 
 
-def read_stored_series(conn: sqlite3.Connection) -> tuple[StoredSeries, ...]:
-    """Every stored series with its newest open time, ordered by ``(venue, symbol, timeframe)``, in one snapshot."""
+def read_stored_series(conn: sqlite3.Connection, candle_conflicts_after_ms: int) -> tuple[StoredSeries, ...]:
+    """Every stored series with its newest open time and whether it has a conflict newer than the cut-off, ordered by
+    ``(venue, symbol, timeframe)``, in one snapshot."""
     conn.execute("BEGIN")
     try:
         verify_schema(conn)
-        return _walk_candle_series(conn)
+        return _walk_candle_series(conn, candle_conflicts_after_ms)
     finally:
         _rollback(conn)
 
@@ -197,34 +213,37 @@ def read_ingest_snapshot(
 ) -> tuple[tuple[StoredSeries, ...], OpenInterestFacts]:
     """The candle series and the open interest series, with their conflicts, in ONE snapshot (contract 6.5.8).
 
-    ``conflicts_after_ms`` is the cut-off: a series counts as conflicted when a conflict record has ``time_ms``
-    strictly greater than it.
+    ``conflicts_after_ms`` is the cut-off, the same for candles and open interest: a series counts as conflicted when a
+    conflict record has its time strictly greater than it.
     """
     conn.execute("BEGIN")
     try:
         verify_schema(conn)
-        candles = _walk_candle_series(conn)
+        candles = _walk_candle_series(conn, conflicts_after_ms)
         return candles, _walk_open_interest_series(conn, conflicts_after_ms)
     finally:
         _rollback(conn)
 
 
 def read_ingest_extensions(
-    conn: sqlite3.Connection, oi_conflicts_after_ms: int | None, funding_conflicts_after_ms: int
+    conn: sqlite3.Connection,
+    oi_conflicts_after_ms: int | None,
+    funding_conflicts_after_ms: int,
+    candle_conflicts_after_ms: int,
 ) -> IngestSnapshot:
     """The candle series, the open interest series (when ``oi_conflicts_after_ms`` is given) and the funding series,
     with their conflicts, in ONE snapshot (contract 6.2.3, 6.5.8, 6.7.8). No open interest statement runs without it."""
     conn.execute("BEGIN")
     try:
         verify_schema(conn)
-        candles = _walk_candle_series(conn)
+        candles = _walk_candle_series(conn, candle_conflicts_after_ms)
         oi = None if oi_conflicts_after_ms is None else _walk_open_interest_series(conn, oi_conflicts_after_ms)
         return IngestSnapshot(candles, oi, _walk_funding_series(conn, funding_conflicts_after_ms))
     finally:
         _rollback(conn)
 
 
-def _walk_candle_series(conn: sqlite3.Connection) -> tuple[StoredSeries, ...]:
+def _walk_candle_series(conn: sqlite3.Connection, conflicts_after_ms: int) -> tuple[StoredSeries, ...]:
     series: list[StoredSeries] = []
     cursor: tuple[str, str, str, int] = _BEFORE_ALL_ROWS
     while True:
@@ -233,7 +252,8 @@ def _walk_candle_series(conn: sqlite3.Connection) -> tuple[StoredSeries, ...]:
             return tuple(series)
         venue, symbol, timeframe = row
         newest = conn.execute(_NEWEST, (venue, symbol, timeframe)).fetchone()[0]
-        series.append(StoredSeries(venue, symbol, timeframe, newest))
+        conflicted = conn.execute(_CANDLE_CONFLICT_PROBE, (venue, symbol, timeframe, conflicts_after_ms)).fetchone()
+        series.append(StoredSeries(venue, symbol, timeframe, newest, conflicted is not None))
         cursor = (venue, symbol, timeframe, newest)
 
 

@@ -8,7 +8,7 @@ the computation only.
 
 from collections.abc import Sequence
 
-from quasar_market_data.api.indicator_engine import compute_function
+from quasar_market_data.api.indicator_engine import compute_function, undefined_function
 from quasar_market_data.api.indicator_reader import IndicatorInputs
 from quasar_market_data.domain.indicator_series import IndicatorSeries, evaluate, read_start_ms
 from quasar_market_data.domain.indicators import IndicatorSpec
@@ -55,6 +55,7 @@ def indicator_results(
                 states=states,
                 prices=prices,
                 compute=compute_function(spec),
+                undefined=undefined_function(spec),
                 output_count=len(spec.outputs),
             )
         )

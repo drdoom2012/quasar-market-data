@@ -3,7 +3,8 @@
 One asyncio task per Collector process, started by ``run`` after the candle loop's first round and its post-check.
 It owns its source, writer and budget and shares only the ExtensionPause with funding (nothing is shared with candle collection) and never imports the candle
 rate limiter, the shared server time or the collection loop (import contract). Any exception that leaves
-``run_open_interest_task`` ends this task only: the caller prints one ``oi-error`` line; the task is not restarted.
+``run_open_interest_task`` ends this run only: the caller prints one ``oi-error`` line and starts the task again after a
+backoff (ADR-0003 A-8), except ``ExtensionStopped``, which ends it for good.
 
 Rounds. The round for boundary ``B`` wakes at ``B + round_offset_ms`` and is cancelled at ``B + 300 s + offset - 15 s``.
 Rounds are sequential in this one task, so two rounds never run concurrently; ``next_round`` runs a late round that is
@@ -313,6 +314,12 @@ class _OpenInterestTask:
     # ---- schedule -------------------------------------------------------------------------------------------------
 
     async def run(self) -> None:
+        try:
+            await self._rounds()
+        finally:  # also when a run ends on an exception: it is restarted (ADR-0003 A-8), its window must not be lost
+            self._emit_measurements(force=True)
+
+    async def _rounds(self) -> None:
         config = self.config
         last: int | None = None
         while not self.stop.is_set():
@@ -342,7 +349,6 @@ class _OpenInterestTask:
             report = await self._round(nxt.boundary_ms, deadline_ns, nxt.skipped, late_ms)
             last = nxt.boundary_ms
             self.emit(report.line())
-        self._emit_measurements(force=True)
 
     async def _wait_until(self, wake_ns: int, wake_ms: int) -> bool:
         """The idle time before the next round: catch-up first, then wait for the wake; ``True`` when stopped."""
@@ -897,5 +903,6 @@ async def run_open_interest_task(
     emit: Emit,
     measurements: OpenInterestMeasurements,
 ) -> None:
-    """Run rounds until ``stop`` is set. Raises on a fatal condition without logging it; never restarts itself."""
+    """Run rounds until ``stop`` is set. Raises on a fatal condition without logging it; never restarts itself (``cli``
+    supervises it, ADR-0003 A-8). The measurements are emitted when the run ends, normally or on an exception."""
     await _OpenInterestTask(source, writer, db, config, budget, activity, clock, sleep, stop, emit, measurements).run()

@@ -174,9 +174,11 @@ CREATE TABLE write_confirmations (
 Error handling:
 
 - **"Not stored" is never fatal.** The callers treat it like a failed attempt of that symbol or page. For candles,
-  `collection_loop.py:172` handles it next to `CandleWriteOutcomeUnknown`. Today every other `CandleWriteError`
-  becomes `FatalLoopError` (`collection_loop.py:438`) [C], and a slow disk must not stop the Collector. For open
-  interest and funding it is a failed page, retried as today.
+  `collect_symbol` handles it next to `CandleWriteOutcomeUnknown`. Today every other `CandleWriteError` becomes
+  `FatalLoopError` (`run_collection_loop`) [C], and a slow disk must not stop the Collector. (Note, 2026-11-17, code
+  review CR-2: a candle write that stored nothing because the database was busy is now `CandleWriteBusy`, a failed
+  attempt like "not stored"; every other `CandleWriteError` is still fatal.) For open interest and funding it is a failed
+  page, retried as today.
 - **A failed confirmation is never a write failure.** The data is committed, and the write returns its normal
   report. The writer logs the failure and keeps the confirmation in memory. It inserts it inside its next **committed** data
   transaction; a data transaction that is rolled back (empty or restamped) carries it on to the next one. It is lost

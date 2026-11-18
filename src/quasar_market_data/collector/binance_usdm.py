@@ -11,6 +11,7 @@ A ``serverTime`` the domain cannot accept (not an int, or outside the timestamp 
 (``SourceError``), so the loop retries with time untrusted instead of stopping.
 """
 
+from collections.abc import Mapping
 from typing import Any, Final
 from urllib.parse import urlsplit
 
@@ -18,7 +19,7 @@ import ccxt
 import ccxt.async_support as ccxt_async
 
 from quasar_market_data.collector.clock import Clock, SystemClock
-from quasar_market_data.collector.kline_source import SourceError
+from quasar_market_data.collector.kline_source import SourceError, SourceRateLimited
 from quasar_market_data.domain.server_time import ServerTimeObservation
 from quasar_market_data.domain.timeframe import Timeframe
 from quasar_market_data.domain.timestamps import ensure_timestamp_ms
@@ -51,6 +52,18 @@ def _require_fapi_base_url(url: object) -> None:
     )
     if actual != expected:
         raise SourceError(f"fapiPublic base URL {url!r} is not https://{_FAPI_HOST}{_FAPI_PATH}")
+
+
+def _retry_after_ms(headers: object) -> int:
+    """``Retry-After`` in whole seconds (at most 12 digits), as milliseconds; 0 when absent or not a plain number."""
+    if not isinstance(headers, Mapping):
+        return 0
+    for name, value in headers.items():
+        if isinstance(name, str) and name.lower() == "retry-after":
+            if type(value) is str and value.isascii() and value.isdigit() and len(value) <= 12:  # int() refuses 4300+
+                return int(value) * 1000
+            return 0
+    return 0
 
 
 def usdm_market_id(markets: object, symbol: str) -> str:
@@ -99,12 +112,29 @@ class BinanceUsdmSource:
             raise
         return cls(client, SystemClock() if clock is None else clock)
 
+    def _source_error(self, error: ccxt.BaseError, what: str) -> SourceError:
+        """``SourceRateLimited`` for an HTTP 429 or 418 or another rate-limit answer, else a plain ``SourceError``.
+
+        CCXT (4.5.89) raises ``DDoSProtection`` for both statuses with the message ``"<id> <status> <reason> <body>"``;
+        ``RateLimitExceeded`` (body code -1003) has no status. ``Retry-After`` is read only for a 429 or a 418; any
+        other rate-limit answer counts as rate limited with none (fail closed: stop asking).
+        """
+        if not isinstance(error, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)):
+            return SourceError(f"{what} failed: {error}")
+        exchange_id = str(getattr(self._exchange, "id", ""))
+        text = str(error)
+        banned = text.startswith(f"{exchange_id} 418 ")
+        retry_after = 0
+        if banned or text.startswith(f"{exchange_id} 429 "):
+            retry_after = _retry_after_ms(getattr(self._exchange, "last_response_headers", None))
+        return SourceRateLimited(f"{what} failed: {error}", retry_after_ms=retry_after, banned=banned)
+
     async def fetch_server_time(self) -> ServerTimeObservation:
         sent_ns = self._clock.monotonic_ns()  # the send: after any queue in front of this call, never before it
         try:
             response = await self._exchange.fapiPublicGetTime()
         except ccxt.BaseError as error:
-            raise SourceError(f"server time request failed: {error}") from error
+            raise self._source_error(error, "server time request") from error
         received_ns, received_wall_ms = self._clock.monotonic_ns(), self._clock.wall_ms()
         server_time = response.get("serverTime") if isinstance(response, dict) else None
         if type(server_time) is not int:
@@ -137,7 +167,7 @@ class BinanceUsdmSource:
         try:
             response = await self._exchange.fapiPublicGetKlines(params)
         except ccxt.BaseError as error:
-            raise SourceError(f"klines request for {symbol!r} failed: {error}") from error
+            raise self._source_error(error, f"klines request for {symbol!r}") from error
         if type(response) is not list:
             raise SourceError(f"klines response must be a list, got {type(response).__name__}")
         return response

@@ -3,8 +3,8 @@
 One asyncio task per Collector process, started by ``run`` after the candle loop's first round and its post-check.
 It owns its source, limiter, pause and writer (nothing is shared with candle collection) and never imports the candle
 rate limiter, the shared server time, the collection loop or an open interest module (import contract). Any
-exception that leaves ``run_funding_rate_task`` ends this task only: the caller prints one ``funding-error`` line;
-the task is not restarted.
+exception that leaves ``run_funding_rate_task`` ends this run only: the caller prints one ``funding-error`` line and
+starts the task again after a backoff (ADR-0003 A-8), except ``ExtensionStopped``, which ends it for good.
 
 The dispatcher. Whenever a worker slot is free and the limiter has room for the class's group, the pure
 ``select_next`` (P-10 selection rules) names the next request; the dispatcher starts a worker for that **single

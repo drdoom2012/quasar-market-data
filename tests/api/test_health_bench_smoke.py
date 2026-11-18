@@ -24,7 +24,7 @@ def test_smoke_profile_reports_the_three_criteria(tmp_path: Path) -> None:
 def test_h3_can_fail_when_a_read_is_not_one_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     real = read_stored_series
 
-    def without_snapshot(conn: Any) -> Any:
+    def without_snapshot(conn: Any, cutoff: int) -> Any:
         # the same reads without BEGIN: each statement sees the latest commit
         class Autocommit:
             def execute(self, sql: str, params: Any = ()) -> Any:
@@ -32,7 +32,7 @@ def test_h3_can_fail_when_a_read_is_not_one_snapshot(tmp_path: Path, monkeypatch
                     return conn.execute("SELECT 1")
                 return conn.execute(sql, params)
 
-        return real(Autocommit())  # type: ignore[arg-type]
+        return real(Autocommit(), cutoff)  # type: ignore[arg-type]
 
     monkeypatch.setattr(bench_health, "read_stored_series", without_snapshot)
 

@@ -15,12 +15,14 @@ from quasar_market_data.api.health_reader import (
     _NEXT_FUNDING_SPAN,
     _UNCONFIRMED,
 )
+from quasar_market_data.config.settings import Instrument
 from quasar_market_data.domain.funding_rate_coverage import FundingRateRule, behind_after_ms
 from quasar_market_data.domain.open_interest_coverage import OpenInterestRule
 from quasar_market_data.domain.timeframe import Timeframe
 from quasar_market_data.storage.connection import open_reader, open_writer
 from tests.api.seed import (
     SAMPLE_RULE,
+    VENUE,
     insert_funding_conflict,
     insert_funding_rate,
     make_database,
@@ -28,7 +30,8 @@ from tests.api.seed import (
 )
 from tests.api.test_funding_rate_endpoint import contract_example
 from tests.api.test_health_universe import AS_OF as GOLDEN_AS_OF
-from tests.api.test_health_universe import GOLDEN, golden_database, s17_fields
+from tests.api.test_health_universe import GOLDEN, conflict_database, golden_database, s17_fields
+from tests.api.test_health_universe import seed as seed_candles
 
 READABILITY_COUNT = _UNCONFIRMED.split(" WHERE ")[0]  # the one statement of 6.2.4 that names every table
 
@@ -438,3 +441,41 @@ def test_a_missing_or_mismatched_database_is_a_503_and_the_probes_are_unchanged(
 
     assert response.status_code == 503 and response.json()["error"]["code"] == "not_ready"
     assert client(tmp_path / "missing.db").get("/health").status_code == 200
+
+
+def _extension_kwargs(universe: Sequence[Instrument], mode: str) -> dict[str, Any]:
+    open_interest_pairs = frozenset((item.venue, item.symbol) for item in universe)
+    modes: dict[str, dict[str, Any]] = {
+        "funding": {"funding_rate": RULE},
+        "funding_and_open_interest": {
+            "funding_rate": RULE,
+            "open_interest": OI_RULE,
+            "open_interest_symbols": open_interest_pairs,
+        },
+        "open_interest": {
+            "funding_rate": None,
+            "open_interest": OI_RULE,
+            "open_interest_symbols": open_interest_pairs,
+        },
+    }
+    return modes[mode]
+
+
+@pytest.mark.parametrize("mode", ["funding", "funding_and_open_interest", "open_interest"])
+def test_a_candle_conflict_degrades_the_status_on_every_production_path(tmp_path: Path, mode: str) -> None:
+    """CR-6: the handler reads the candle part by three paths (funding on, only open interest, neither enabled)."""
+    universe = (Instrument(VENUE, "A", "5m"), Instrument(VENUE, "B", "5m"))
+    kwargs = _extension_kwargs(universe, mode)
+    slot_990 = GOLDEN_AS_OF - 20_000 - 10 * 300_000  # slot 990: a fresh slot: inside the 24 h window
+    clean = seed_candles(tmp_path / "clean.db", {("A", "5m"): 999, ("B", "5m"): 999})
+    conflicted = conflict_database(tmp_path / "c.db", {("A", "5m"): 999, ("B", "5m"): 999}, {("A", "5m"): slot_990})
+
+    reference = ingest(clean, GOLDEN_AS_OF, universe=universe, **kwargs)
+    body = ingest(conflicted, GOLDEN_AS_OF, universe=universe, **kwargs)
+
+    assert reference["status"] == "current" and reference["conflicted_series"] == 0
+    assert body["status"] == "degraded" and body["conflicted_series"] == 1
+    for key in ("open_interest", "funding_rate"):  # the candle conflict is the candle part's business only
+        assert body[key] == reference[key]
+    assert (body["funding_rate"] is not None) == (kwargs.get("funding_rate") is not None)
+    assert (body["open_interest"] is not None) == ("open_interest" in kwargs)

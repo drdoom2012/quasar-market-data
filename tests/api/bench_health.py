@@ -44,6 +44,8 @@ BASELINE = (20, 3)  # series, rows per series: the tiny database H1 compares wit
 READS = 5
 H1_FACTOR = 2
 H2_TARGET_MS = 250
+OLD_CONFLICTS_PER_SERIES = 20  # candle conflict records older than the cut-off: the probe must seek past them (CR-6)
+CONFLICT_CUTOFF_MS = BASE_MS  # a conflict counts when its slot is newer than this; the seeded ones are all older
 
 
 class BenchError(Exception):
@@ -66,6 +68,15 @@ def build_database(path: Path, series: int, rows_per_series: int) -> int:
                 " turnover, ingested_at_ms) VALUES (?, ?, '5m', ?, '1', '2', '1', '1', '1', NULL, ?)",
                 ((VENUE, symbol_name(i), BASE_MS + k * TF_MS, BASE_MS) for k in range(rows_per_series)),
             )
+        conn.executemany(
+            "INSERT INTO candle_conflicts (venue, symbol, timeframe, open_time_ms, open, high, low, close, volume,"
+            " turnover, first_seen_at_ms) VALUES (?, ?, '5m', ?, '1', ?, '1', ?, '1', NULL, ?)",
+            (
+                (VENUE, symbol_name(i), BASE_MS - (n + 1) * TF_MS, str(10 + n), str(10 + n), BASE_MS)
+                for i in range(series)
+                for n in range(OLD_CONFLICTS_PER_SERIES)
+            ),
+        )
         conn.execute("COMMIT")
         load_readability_window(conn, series)
     finally:
@@ -106,7 +117,7 @@ def steps_per_series(path: Path, series: int) -> float:
 
     conn.set_progress_handler(tick, 1)
     try:
-        read_stored_series(conn)
+        read_stored_series(conn, CONFLICT_CUTOFF_MS)
     finally:
         conn.set_progress_handler(None, 1)
         conn.close()
@@ -120,7 +131,7 @@ def _timed_reads(path: Path, reads: int) -> tuple[list[float], list[tuple[Stored
         conn = open_reader(path)
         try:
             start = perf_counter()
-            results.append(read_stored_series(conn))
+            results.append(read_stored_series(conn, CONFLICT_CUTOFF_MS))
             times.append((perf_counter() - start) * 1000)
         finally:
             conn.close()
@@ -201,14 +212,14 @@ def _reads_with_commits(path: Path, series: int, rows: int, reads: int) -> tuple
         for _ in range(reads):
             ref_conn = open_reader(path)
             try:
-                reference = read_stored_series(ref_conn)
+                reference = read_stored_series(ref_conn, CONFLICT_CUTOFF_MS)
             finally:
                 ref_conn.close()
             conn = open_reader(path)
             proxy = _CommitDuringRead(conn, commit, after=max(1, series // 2))
             try:
                 start = perf_counter()
-                result = read_stored_series(proxy)  # type: ignore[arg-type]
+                result = read_stored_series(proxy, CONFLICT_CUTOFF_MS)  # type: ignore[arg-type]
                 times.append((perf_counter() - start) * 1000)
             finally:
                 conn.close()

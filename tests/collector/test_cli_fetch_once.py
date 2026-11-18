@@ -133,8 +133,24 @@ def test_invalid_candle_exits_three(db: Path, capsys: pytest.CaptureFixture[str]
     rows[5][2] = "1"
     clock = FakeClock()
     assert run_cli(db, FakeSource(clock, rows), clock) == 3
-    assert capsys.readouterr().out.splitlines()[2] == "inserted=99 duplicates=0 conflicts=0 pending=0 invalid=1"
+    out = capsys.readouterr().out.splitlines()
+    assert out[2] == "inserted=99 duplicates=0 conflicts=0 pending=0 invalid=1"
+    assert len(out) == 4 and out[3].startswith("invalid candle symbol=")  # the rule is named after the counts
+    assert f"open_time_ms={int(rows[5][0])} " in out[3] and "HIGH_BELOW" in out[3]
     assert candle_count(db) == 99
+
+
+def test_more_than_twenty_invalid_candles_end_in_one_overflow_line(
+    db: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rows = closed_rows()
+    for index in range(25):
+        rows[index][2] = "1"
+    clock = FakeClock()
+    assert run_cli(db, FakeSource(clock, rows), clock) == 3
+    out = capsys.readouterr().out.splitlines()
+    assert len([line for line in out if line.startswith("invalid candle")]) == 20
+    assert out[-1] == "... and 5 more"
 
 
 def failing_source(kind: str, clock: FakeClock) -> FakeSource:

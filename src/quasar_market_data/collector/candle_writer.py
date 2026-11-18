@@ -8,7 +8,9 @@ Every committed batch is one registered write transaction, stamped by the writer
 confirmed when its ``COMMIT`` ended within the readability bound (``collector/readability.py``, ADR-0005 P-3). A batch
 that stores nothing new (only duplicates and conflicts already recorded) is rolled back. A batch still open when it
 is too old to commit within the bound is rolled back and restamped; after ``CANDLE_STAMP_ATTEMPTS`` it fails with
-``CandleWriteNotStored``, which is certain: nothing was written, retry later.
+``CandleWriteNotStored``, which is certain: nothing was written, retry later. A batch that could not take or keep the
+write lock within the busy timeout fails with ``CandleWriteBusy``, equally certain and retried by the collection loop and
+by backfill; any other failure that stored nothing is the base ``CandleWriteError`` and is not retried.
 
 What it does NOT guarantee: that a candle is closed. ``ValidatedCandle`` proves validity only, so a
 validated but still-forming candle is persisted like any other. Passing only eligible candles
@@ -51,6 +53,14 @@ class CandleWriteOutcomeUnknown(CandleWriteError):
     """
 
 
+class CandleWriteBusy(CandleWriteError):
+    """The database was locked longer than the busy timeout; rolled back, nothing was written (certain).
+
+    Retry later. Only ``SQLITE_BUSY`` (and its extended codes) is classified so: any other storage failure stays the
+    base ``CandleWriteError``, which ends the Collector, so that a permanent failure is never retried into silence.
+    """
+
+
 class CandleWriteNotStored(CandleWriteError):
     """Every attempt was too old to commit within the readability bound and was rolled back: nothing was written."""
 
@@ -85,6 +95,15 @@ def _require_writer_connection(conn: sqlite3.Connection) -> None:
         raise CandleWriteError("recursive_triggers is off: INSERT OR REPLACE would bypass the immutability triggers")
     if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
         raise CandleWriteError("database is not in WAL mode")
+
+
+def _is_busy(error: sqlite3.Error) -> bool:
+    """``SQLITE_BUSY`` or one of its extended codes (``sqlite_errorcode`` reports extended codes).
+
+    A copy of the helper of the extension writers, which candle collection must not import (import contract).
+    """
+    code = getattr(error, "sqlite_errorcode", None)
+    return isinstance(code, int) and code & 0xFF == sqlite3.SQLITE_BUSY
 
 
 class CandleWriter:
@@ -135,12 +154,16 @@ class CandleWriter:
         confirmed = not self._unusable
         if not commit_issued:
             if confirmed:
+                if _is_busy(error):
+                    return CandleWriteBusy(f"database busy; rolled back, nothing was written: {error}")
                 return CandleWriteError(f"batch rolled back; nothing was written: {error}")
             return CandleWriteError(
                 "batch not committed; rollback could not be confirmed; this connection is unusable and may hold "
                 f"the write lock until it is closed: {error}"
             )
         if was_open and confirmed:
+            if _is_busy(error):
+                return CandleWriteBusy(f"database busy at COMMIT; rolled back, nothing was written: {error}")
             return CandleWriteError(f"COMMIT failed and was rolled back; nothing was written: {error}")
         suffix = "; the writer is now unusable" if self._unusable else ""
         return CandleWriteOutcomeUnknown(

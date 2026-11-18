@@ -17,16 +17,27 @@ from quasar_market_data.collector.backfill import (
     PAGE_BUDGET_MS,
     RESCAN_CYCLES,
     UNPROVEN_RETRY_CYCLES,
+    UNSETTLED_RETRY_CYCLES,
     BackfillConfig,
     Backfiller,
     SliceReport,
     SliceStatus,
 )
-from quasar_market_data.collector.candle_writer import CandleWriteNotStored, CandleWriteOutcomeUnknown, WriteReport
+from quasar_market_data.collector.candle_writer import (
+    CandleWriteBusy,
+    CandleWriteNotStored,
+    CandleWriteOutcomeUnknown,
+    WriteReport,
+)
+from quasar_market_data.collector.collection_loop import LoopConfig
 from quasar_market_data.collector.hole_reader import HoleReadError
-from quasar_market_data.collector.kline_source import SourceError
+from quasar_market_data.collector.kline_source import SourceError, SourcePaused, SourceRateLimited
 from quasar_market_data.domain.backfill import Attribution
+from quasar_market_data.domain.timeframe import Timeframe
 from tests.collector.backfill_fakes import ROOM_MS, SYMBOL, TF, Env, Request
+
+FIVE = Timeframe("5m")
+DAY_MS = 86_400_000
 
 
 def go(
@@ -287,6 +298,19 @@ def test_a_page_not_stored_within_the_readability_bound_is_a_failed_page_not_an_
     go(tmp_path, body, days=9)
 
 
+def test_a_busy_page_is_a_failed_page_not_an_unknown_one_and_not_an_exception(tmp_path: Path) -> None:
+    async def body(env: Env) -> None:
+        env.store([env.slot(2500)])
+        env.source.series[SYMBOL] = {env.slot(i) for i in range(2500)}
+        env.sink.raises = {2: CandleWriteBusy("database busy; rolled back, nothing was written")}
+        await env.backfiller().run_idle(env.window())
+        r = only(env)
+        assert r.attribution is not Attribution.WRITE_UNKNOWN and r.status is SliceStatus.BACKOFF
+        assert r.pages == 1 and r.reason is not None and "database busy" in r.reason
+
+    go(tmp_path, body, days=9)
+
+
 def test_an_unknown_write_outcome_makes_recovery_unverified(tmp_path: Path) -> None:
     async def body(env: Env) -> None:
         env.store([env.slot(2500)])
@@ -363,7 +387,14 @@ def test_backfill_module_never_writes_except_through_fetch_once() -> None:
 
 
 def test_the_slice_line_has_no_done_filled_or_complete() -> None:
-    assert {s.value for s in SliceStatus} == {"no_targets", "progress", "backoff", "time_untrusted", "suspended"}
+    assert {s.value for s in SliceStatus} == {
+        "no_targets",
+        "progress",
+        "backoff",
+        "time_untrusted",
+        "paused",
+        "suspended",
+    }
     fields = set(SliceReport.__dataclass_fields__)
     assert not {"done", "filled", "complete", "unavailable"} & fields
     assert not any(word in name for name in fields for word in ("done", "filled", "complete", "unavailable"))
@@ -547,6 +578,61 @@ def test_a_source_error_backs_off_exponentially_to_the_cap(tmp_path: Path) -> No
         assert MAX_BACKOFF_CYCLES == 12
 
     go(tmp_path, body)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [SourcePaused(60_000), SourceRateLimited("429", retry_after_ms=0, banned=False)],
+    ids=["paused", "rate_limited"],
+)
+def test_a_pause_ends_the_window_without_a_backoff_or_a_failure_count(tmp_path: Path, error: SourceError) -> None:
+    async def body(env: Env) -> None:
+        for symbol in ("S0", "S1"):
+            env.store([env.slot(0), env.slot(1), env.slot(12)], symbol=symbol)
+            env.source.series[symbol] = {env.slot(i) for i in range(2, 12)}
+        env.source.errors["S0"] = error
+        bf = env.backfiller()
+        await bf.run_idle(env.window())
+        assert [(r.symbol, r.status) for r in env.slices] == [("S0", SliceStatus.PAUSED)]  # one line, the window ends
+        assert env.slices[0].reason is not None and env.slices[0].attribution is not Attribution.WRITE_UNKNOWN
+        assert [r.symbol for r in env.source.requests] == ["S0"]  # S1 was not asked: the pause covers every symbol
+        # no back-off: the next window (it starts at S1: round robin) asks S0 again, a failure would have skipped it
+        await bf.run_idle(env.window())
+        assert [r.symbol for r in env.source.requests] == ["S0", "S1", "S0"]
+        del env.source.errors["S0"]
+        await bf.run_idle(env.window())  # the pause is over: S0 is filled
+        assert any(r.symbol == "S0" and r.status is SliceStatus.PROGRESS for r in env.slices)
+
+    go(tmp_path, body, symbols=("S0", "S1"))
+
+
+def test_invalid_rows_of_a_slice_are_described_up_to_five_and_counted_in_full(tmp_path: Path) -> None:
+    async def body(env: Env) -> None:
+        hole(env, 2, 11)
+        for index in range(2, 12):
+            env.source.row_values[env.slot(index)] = {"high": "1"}  # high below the low: invalid, never stored
+        await env.backfiller().run_idle(env.window())
+        report = only(env)
+        assert report.invalid == 10 and report.stored == 0
+        assert len(report.invalid_detail) == 5  # the first five, in page order
+        assert all("invalid candle symbol=" in line and "HIGH_BELOW" in line for line in report.invalid_detail)
+        assert f"open_time_ms={env.slot(2)} " in report.invalid_detail[0]
+
+    go(tmp_path, body)
+
+
+def test_the_invalid_rows_of_page_one_survive_a_failure_on_page_two(tmp_path: Path) -> None:
+    async def body(env: Env) -> None:
+        env.store([env.slot(2500)])
+        env.source.series[SYMBOL] = {env.slot(i) for i in range(2500)}
+        env.source.row_values[env.slot(0)] = {"high": "1"}  # the first page holds an invalid row
+        env.sink.raises = {2: CandleWriteNotStored("too old to commit")}  # the second page fails
+        await env.backfiller().run_idle(env.window())
+        report = only(env)
+        assert report.status is SliceStatus.BACKOFF and report.pages == 1
+        assert len(report.invalid_detail) == 1 and f"open_time_ms={env.slot(0)} " in report.invalid_detail[0]
+
+    go(tmp_path, body, days=9)
 
 
 def test_success_resets_the_backoff(tmp_path: Path) -> None:
@@ -989,12 +1075,67 @@ def test_an_unknown_outcome_after_the_commit_is_write_unknown_not_foreign_writes
     go(tmp_path, body)
 
 
-def test_a_fully_served_target_that_recovers_nothing_is_not_re_requested_every_window(tmp_path: Path) -> None:
+def test_a_served_target_whose_rows_stay_invalid_is_asked_again_after_an_hour_then_less_and_less_often(
+    tmp_path: Path,
+) -> None:
+    """CR-8 (F-15): "nothing inserted" is not proof that the exchange has nothing, so the first retry is early; but
+    validation is deterministic, so a row that stays invalid converges to the old one-day wait (12, 24, 48, 96 ... 288)."""
+
     async def body(env: Env) -> None:
         hole(env, 2, 11)
         env.source.row_values = {env.slot(i): {"high": "0.1"} for i in range(2, 12)}  # every row stays invalid
         bf = env.backfiller()
-        assert await request_cycles(env, bf, UNPROVEN_RETRY_CYCLES + 1) == [1, UNPROVEN_RETRY_CYCLES + 1]
+        cycles = await request_cycles(env, bf, 372)
+        assert cycles == [1, 13, 37, 85, 181]  # the gaps 12, 24, 48 and 96 cycles
+        assert UNSETTLED_RETRY_CYCLES < UNPROVEN_RETRY_CYCLES == 288
+        later = await request_cycles(env, bf, 300)  # cycles 373 to 672: the gap is 192, then the cap of 288
+        assert [c + 372 for c in later] == [373, 661]
+
+    go(tmp_path, body)
+
+
+def test_a_target_with_a_pending_row_is_asked_again_after_an_hour(tmp_path: Path) -> None:
+    """Every row is pending (the publication delay is longer than the hole is old): served in full, nothing inserted."""
+
+    async def body(env: Env) -> None:
+        env.loop_config = LoopConfig(symbols=env.symbols, timeframe=FIVE, limit=100, publication_delay_ms=30 * DAY_MS)
+        hole(env, 2, 11)
+        bf = env.backfiller()
+        assert await request_cycles(env, bf, 14) == [1, 13]
+        assert only_last(env).pending == 10 and only_last(env).stored == 0
+
+    go(tmp_path, body, days=2)
+
+
+def test_a_partly_served_target_with_invalid_rows_keeps_the_long_wait(tmp_path: Path) -> None:
+    """Only a fully served target is unsettled: when the exchange served part of it, "tried, nothing returned" holds."""
+
+    async def body(env: Env) -> None:
+        hole(env, 2, 11)
+        env.source.series[SYMBOL] = {env.slot(i) for i in range(2, 9)}  # seven of the ten slots
+        env.source.row_values = {env.slot(i): {"high": "0.1"} for i in range(2, 9)}  # and all of them invalid
+        bf = env.backfiller()
+        assert await request_cycles(env, bf, UNSETTLED_RETRY_CYCLES + 2) == [1]
+        assert only(env).served_some == 1 and only(env).stored == 0
+
+    go(tmp_path, body)
+
+
+def test_a_served_target_that_was_invalid_once_is_filled_within_the_hour_instead_of_a_day_later(tmp_path: Path) -> None:
+    async def body(env: Env) -> None:
+        hole(env, 2, 11)
+        env.source.row_values = {
+            env.slot(i): {"high": "0.1"} for i in range(2, 12)
+        }  # every row invalid on the first fetch
+        bf = env.backfiller()
+        await bf.run_idle(env.window())  # cycle 1: fully served, nothing inserted, ten invalid rows
+        assert only(env).stored == 0 and only(env).invalid == 10
+        env.source.row_values = {}  # the exchange serves good rows now
+        for _ in range(UNSETTLED_RETRY_CYCLES):  # cycles 2 to 13: the hour passes
+            await bf.run_idle(env.window())
+        assert {env.slot(i) for i in range(2, 12)} <= set(
+            env.stored()
+        )  # recovered within the hour, not after 288 cycles
 
     go(tmp_path, body)
 

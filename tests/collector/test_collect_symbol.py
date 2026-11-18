@@ -8,7 +8,12 @@ from typing import Any
 import pytest
 
 from quasar_market_data.collector.async_candle_writer import AsyncCandleWriter
-from quasar_market_data.collector.candle_writer import CandleWriteError, CandleWriteOutcomeUnknown, CandleWriter
+from quasar_market_data.collector.candle_writer import (
+    CandleWriteBusy,
+    CandleWriteError,
+    CandleWriteOutcomeUnknown,
+    CandleWriter,
+)
 from quasar_market_data.collector.collection_loop import (
     RetryPolicy,
     SymbolOutcome,
@@ -17,7 +22,8 @@ from quasar_market_data.collector.collection_loop import (
     collect_symbol,
 )
 from quasar_market_data.collector.fetch_once import CandleSink, FetchOnceConfig
-from quasar_market_data.collector.kline_source import KlineSource, SourceError
+from quasar_market_data.collector.kline_source import KlineSource, SourceError, SourcePaused, SourceRateLimited
+from quasar_market_data.collector.rate_limiter import RateLimitedSource, RateLimiter, RateLimitPause
 from quasar_market_data.domain.validation import ValidatedCandle
 from quasar_market_data.storage.connection import open_writer
 from quasar_market_data.storage.migrate import migrate
@@ -164,6 +170,24 @@ def test_a_failing_write_that_stored_nothing_propagates_without_a_retry() -> Non
     assert len(sink.calls) == 1 and sleep.calls == []
 
 
+def test_a_busy_write_is_a_failed_attempt_and_retried_not_fatal() -> None:
+    clock = FakeClock()
+    sleep = AdvancingSleep(clock)
+    sink = ControlledSink(raises=[CandleWriteBusy("database busy; rolled back, nothing was written")])
+    result = collect_with(lambda: sink_of(sink), FakeSource(clock, closed_rows()), clock, sleep)
+    assert (result.outcome, result.attempts) == (SymbolOutcome.COLLECTED, 2)
+    assert len(sink.calls) == 2 and len(sleep.calls) == 1
+
+
+def test_a_write_that_stays_busy_gives_up_with_the_busy_text_and_does_not_raise() -> None:
+    clock = FakeClock()
+    sleep = AdvancingSleep(clock)
+    sink = ControlledSink(raises=[CandleWriteBusy("database busy; rolled back, nothing was written")] * 6)
+    result = collect_with(lambda: sink_of(sink), FakeSource(clock, closed_rows()), clock, sleep)
+    assert result.outcome is SymbolOutcome.GAVE_UP and result.attempts == 6
+    assert result.last_problem is not None and "database busy" in result.last_problem
+
+
 def test_pending_target_is_retried_with_the_exact_waits(db: Path) -> None:
     clock = FakeClock()
     sleep = AdvancingSleep(clock)
@@ -187,6 +211,133 @@ def test_pending_then_confirmable_stops_retrying(db: Path) -> None:
     source.on_klines = on_klines
     result = collect_real(db, source, clock)
     assert result.attempts == 3 and result.outcome is SymbolOutcome.COLLECTED
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        SourceRateLimited("429", retry_after_ms=0, banned=False),
+        SourceRateLimited("418", retry_after_ms=0, banned=True),
+        SourcePaused(1000),
+    ],
+    ids=["429", "418", "paused"],
+)
+def test_a_rate_limit_answer_or_a_running_pause_gives_the_symbol_up_at_once(error: SourceError) -> None:
+    clock = FakeClock()
+    sleep = AdvancingSleep(clock)
+    sink = ControlledSink()
+    source = FakeSource(clock, closed_rows(), klines_error=error)
+    result = collect_with(lambda: sink_of(sink), source, clock, sleep)
+    assert result.outcome is SymbolOutcome.GAVE_UP and result.attempts == 1
+    assert sleep.calls == [] and len(source.kline_calls) == 1 and sink.calls == []
+    assert result.last_problem is not None and str(error) in result.last_problem
+
+
+def test_a_429_on_the_time_request_sends_no_klines_request_and_gives_up_after_one_attempt() -> None:
+    """The time failure is swallowed by ``fetch_once`` (no observation), so the pause is what stops the attempt."""
+    clock = FakeClock()
+    sleep = AdvancingSleep(clock)
+    inner = FakeSource(clock, closed_rows(), time_error=SourceRateLimited("429", retry_after_ms=0, banned=False))
+    source = RateLimitedSource(inner, RateLimiter(0, clock, sleep), RateLimitPause(clock))
+    result = collect_with(lambda: sink_of(ControlledSink()), source, clock, sleep)  # type: ignore[arg-type]
+    assert result.outcome is SymbolOutcome.GAVE_UP and result.attempts == 1
+    assert inner.time_calls == 1 and inner.kline_calls == [] and sleep.calls == []
+    assert result.last_problem is not None and "paused" in result.last_problem
+
+
+def _with_invalid(rows: list[list[Any]], open_ms: int) -> list[list[Any]]:
+    for row in rows:
+        if int(row[0]) == open_ms:
+            row[2] = "1"  # the high falls below the low and the open: HIGH_BELOW_*
+    return rows
+
+
+def test_an_invalid_candle_outside_the_target_is_named_while_the_target_is_collected(db: Path) -> None:
+    older = int(closed_rows()[5][0])
+    clock = FakeClock()
+    result = collect_real(db, FakeSource(clock, _with_invalid(closed_rows(), older)), clock)
+    assert result.outcome is SymbolOutcome.COLLECTED  # the round used to say only this
+    (line,) = result.invalid_detail
+    assert f"symbol={SYMBOL} timeframe=5m open_time_ms={older} " in line and "HIGH_BELOW" in line
+    assert older not in stored_opens(db) and TARGET in stored_opens(db)
+
+
+def test_an_invalid_target_is_named_with_its_rule(db: Path) -> None:
+    clock = FakeClock()
+    result = collect_real(db, FakeSource(clock, _with_invalid(closed_rows(), TARGET)), clock)
+    assert result.outcome is SymbolOutcome.GAVE_UP and result.attempts == 6
+    assert result.last_problem == "target not confirmed (pending=0, invalid=1)"
+    (line,) = result.invalid_detail  # six attempts saw the same candle: reported once
+    assert f"open_time_ms={TARGET} " in line and "HIGH_BELOW" in line
+    assert TARGET not in stored_opens(db)
+
+
+def test_a_candle_that_was_invalid_and_is_valid_on_a_later_attempt_is_not_reported(db: Path) -> None:
+    clock = FakeClock()
+    source = FakeSource(clock, _with_invalid(closed_rows(), TARGET))
+    calls: list[int] = []
+
+    def on_klines() -> None:
+        calls.append(1)
+        if len(calls) == 2:
+            source.rows = closed_rows()  # the exchange corrected the candle
+
+    source.on_klines = on_klines
+    result = collect_real(db, source, clock)
+    assert result.outcome is SymbolOutcome.COLLECTED and result.attempts == 2
+    assert result.invalid_detail == ()  # the latest classification of the slot wins
+
+
+def test_an_invalid_candle_is_kept_when_a_later_attempt_has_untrusted_time(db: Path) -> None:
+    """Pending is not a validation verdict: untrusted time judges nothing, so it must not erase a finding."""
+    clock = FakeClock()
+    source = FakeSource(clock, _with_invalid(closed_rows(), TARGET))
+    calls: list[int] = []
+
+    def on_klines() -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            source.rtt_ms = 3_000  # the next attempts measure a round trip too large to trust the server time
+
+    source.on_klines = on_klines
+    result = collect_real(db, source, clock)
+    assert result.outcome is SymbolOutcome.GAVE_UP and result.attempts == 6
+    assert result.last_problem is not None and result.last_problem.startswith("time untrusted")
+    (line,) = result.invalid_detail
+    assert f"open_time_ms={TARGET} " in line  # seen on attempt 1, never contradicted by a later verdict
+
+
+def test_the_untrusted_time_attempt_does_not_hide_the_earlier_finding_in_the_selection_logic() -> None:
+    from quasar_market_data.domain.closed_candles import select_closed_candles
+    from quasar_market_data.domain.server_time import TimeRejection, UntrustedTime
+    from tests.domain.test_candle import make_candle
+
+    selection = select_closed_candles(
+        [make_candle(high="98", low="99")], 15_000, UntrustedTime(TimeRejection.NO_OBSERVATION)
+    )
+    assert selection.invalid == () and len(selection.pending) == 1  # why only `eligible` may clear a finding
+
+
+def test_no_invalid_candle_means_no_detail(db: Path) -> None:
+    clock = FakeClock()
+    result = collect_real(db, FakeSource(clock, closed_rows()), clock)
+    assert result.outcome is SymbolOutcome.COLLECTED and result.invalid_detail == ()
+
+
+def test_an_invalid_candle_seen_before_a_source_error_is_still_reported(db: Path) -> None:
+    clock = FakeClock()
+    source = FakeSource(clock, _with_invalid(closed_rows(), TARGET))
+    calls: list[int] = []
+
+    def on_klines() -> None:
+        calls.append(1)
+        if len(calls) == 2:
+            source.klines_error = SourceError("down")
+
+    source.on_klines = on_klines
+    result = collect_real(db, source, clock)
+    assert result.outcome is SymbolOutcome.GAVE_UP
+    assert len(result.invalid_detail) == 1  # kept across the later failed attempts
 
 
 def test_untrusted_time_is_retried_then_gives_up(db: Path) -> None:

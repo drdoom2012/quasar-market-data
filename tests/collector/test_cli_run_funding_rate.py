@@ -50,6 +50,8 @@ class Recorder:
         self.events: list[str] = []
         self.calls: list[dict[str, Any]] = []
         self.opened: list[FakeFundingSource] = []
+        self.limiters: list[FundingRateLimiter] = []
+        self.pauses: list[ExtensionPause] = []
 
 
 @pytest.fixture
@@ -80,7 +82,15 @@ def stub_task(
     ) -> None:
         rec.events.append("task")
         rec.calls.append(
-            {"source": source, "writer": writer, "config": config, "limiter": limiter, "pause": pause, "emit": emit}
+            {
+                "earlier_writer_states": [call["writer"].state.value for call in rec.calls],  # at this run's start
+                "source": source,
+                "writer": writer,
+                "config": config,
+                "limiter": limiter,
+                "pause": pause,
+                "emit": emit,
+            }
         )
         if behaviour is not None:
             await behaviour(stop=stop, emit=emit)
@@ -93,14 +103,16 @@ def stub_task(
 
 
 def opener(
-    rec: Recorder, clock: FakeClock, error: BaseException | None = None
+    rec: Recorder, clock: FakeClock, error: BaseException | None = None, *, error_times: int | None = None
 ) -> Callable[..., Awaitable[FundingRateOnceSource]]:
     async def open_funding(
         limiter: FundingRateLimiter, pause: ExtensionPause, received: Clock
     ) -> FundingRateOnceSource:
         rec.events.append("open")
         assert isinstance(limiter, FundingRateLimiter) and isinstance(pause, ExtensionPause) and received is clock
-        if error is not None:
+        rec.limiters.append(limiter)
+        rec.pauses.append(pause)
+        if error is not None and (error_times is None or rec.events.count("open") <= error_times):
             raise error
         source = FakeFundingSource(clock)
         rec.opened.append(source)
@@ -123,7 +135,14 @@ def stop_when_started(clock: FakeClock, rec: Recorder, *, wait: bool) -> Advanci
 
 
 def run_cli(
-    db: Path, rec: Recorder, table: str | None, *, error: BaseException | None = None, wait: bool = True
+    db: Path,
+    rec: Recorder,
+    table: str | None,
+    *,
+    error: BaseException | None = None,
+    error_times: int | None = None,
+    wait: bool = True,
+    until: Callable[[], bool] | None = None,
 ) -> int:
     clock = FakeClock()
     source = FakeSource(clock, forming_rows(), on_klines=lambda: rec.events.append("klines"))
@@ -131,12 +150,23 @@ def run_cli(
     async def open_source() -> FakeSource:
         return source
 
+    if until is None:
+        sleep = stop_when_started(clock, rec, wait=wait and table is not None and "enabled = true" in table)
+    else:  # SIGTERM on the first sleep after ``until`` holds: a restart needs time that a plain stop would cut short
+        sleeps = [0]
+
+        def hook(ms: int) -> None:  # bounded: a regression must fail on its assertions, not spin forever
+            sleeps[0] += 1
+            if until() or sleeps[0] > 5_000:
+                signal.raise_signal(signal.SIGTERM)
+
+        sleep = AdvancingSleep(clock, on_sleep=hook)
     return main(
         ["run", config_path(db, table)],
         open_source=open_source,
-        open_funding_source=opener(rec, clock, error),
+        open_funding_source=opener(rec, clock, error, error_times=error_times),
         clock=clock,
-        sleep=stop_when_started(clock, rec, wait=wait and table is not None and "enabled = true" in table),
+        sleep=sleep,
     )
 
 
@@ -203,22 +233,117 @@ def test_the_task_is_not_started_when_round_one_is_fatal(
     assert "open" not in rec.events and "task" not in rec.events
 
 
-@pytest.mark.parametrize("failure", ["task", "factory", "stopped"])
-def test_a_failing_funding_task_ends_only_itself(
-    db: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], failure: str
-) -> None:
-    async def boom(*, stop: asyncio.Event, emit: Callable[[str], None]) -> None:
-        raise ExtensionStopped if failure == "stopped" else RuntimeError("boom")
+def fake_restart_wait(monkeypatch: pytest.MonkeyPatch, delays: list[int], *, restarts: int = 1) -> None:
+    """The supervisor's backoff without time: the first ``restarts`` waits return at once, the next waits for stop."""
 
-    stub_task(monkeypatch, rec, boom if failure in ("task", "stopped") else None)
-    error = RuntimeError("no client") if failure == "factory" else None
-    assert run_cli(db, rec, TABLE, error=error) == 0  # the exit status is the candle loop's
+    def factory(sleep: Any) -> Callable[[int, asyncio.Event], Awaitable[bool]]:
+        async def wait(ms: int, stop: asyncio.Event) -> bool:
+            delays.append(ms)
+            await asyncio.sleep(0)
+            if len(delays) <= restarts:
+                return stop.is_set()
+            await stop.wait()
+            return True
+
+        return wait
+
+    monkeypatch.setattr(cli, "_restart_wait", factory)
+
+
+def fail_first_run(failures: list[BaseException]) -> Callable[..., Awaitable[None]]:
+    """A stub that raises the next of ``failures`` and, when there are none left, runs until stop."""
+
+    async def behaviour(*, stop: asyncio.Event, emit: Callable[[str], None]) -> None:
+        if failures:
+            raise failures.pop(0)
+        await stop.wait()
+
+    return behaviour
+
+
+def test_a_failing_funding_task_is_restarted_with_a_fresh_source_and_writer_and_the_same_limiter(
+    db: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stub_task(monkeypatch, rec, fail_first_run([RuntimeError("boom")]))
+    delays: list[int] = []
+    fake_restart_wait(monkeypatch, delays)
+    assert run_cli(db, rec, TABLE, until=lambda: rec.events.count("task") >= 2) == 0  # the candle loop's exit status
     err = capsys.readouterr().err
-    expected = {"task": "RuntimeError: boom", "factory": "RuntimeError: no client", "stopped": "ExtensionStopped"}[
-        failure
-    ]
-    assert f"funding-error task stopped: {expected}" in err and "Traceback" not in err
+    assert rec.events.count("task") == 2 and rec.events.count("open") == 2
+    assert delays == [60_000]
+    assert "funding-error task stopped: RuntimeError: boom; restart 1 in 60 s" in err and "Traceback" in err
+    assert rec.limiters[0] is rec.limiters[1]  # the starts still inside Binance's window are remembered
+    assert rec.opened[0] is not rec.opened[1] and rec.opened[0].closed
+    assert rec.calls[0]["writer"] is not rec.calls[1]["writer"]
+    assert rec.calls[1]["earlier_writer_states"] == ["closed"]  # the failed run's writer is closed before the next run
     assert candle_count(db) == 1  # candle collection went on
+
+
+def test_a_failing_client_factory_is_retried(
+    db: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stub_task(monkeypatch, rec)
+    delays: list[int] = []
+    fake_restart_wait(monkeypatch, delays)
+    code = run_cli(
+        db, rec, TABLE, error=RuntimeError("no client"), error_times=1, until=lambda: rec.events.count("task") >= 1
+    )
+    assert code == 0 and rec.events.count("open") == 2 and rec.events.count("task") == 1
+    assert delays == [60_000]
+    assert "funding-error task stopped: RuntimeError: no client; restart 1 in 60 s" in capsys.readouterr().err
+
+
+def test_a_task_that_keeps_failing_is_restarted_once_per_backoff_not_in_a_loop(
+    db: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stub_task(monkeypatch, rec, fail_first_run([RuntimeError("boom")] * 1000))
+    delays: list[int] = []
+    fake_restart_wait(monkeypatch, delays, restarts=0)  # the first backoff never ends before the stop
+    assert run_cli(db, rec, TABLE, until=lambda: len(delays) >= 1) == 0
+    err = capsys.readouterr().err
+    assert err.count("funding-error task stopped: RuntimeError: boom; restart") == 1  # one line, then the backoff
+    assert rec.events.count("task") == 1 and delays == [60_000]
+
+
+def test_a_ban_ends_the_task_for_good_without_a_restart_or_a_traceback(
+    db: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stub_task(monkeypatch, rec, fail_first_run([ExtensionStopped()]))
+    delays: list[int] = []
+    fake_restart_wait(monkeypatch, delays)
+    assert run_cli(db, rec, TABLE) == 0
+    err = capsys.readouterr().err
+    assert "funding-error task stopped: ExtensionStopped" in err and "restart" not in err and "Traceback" not in err
+    assert rec.events.count("task") == 1 and delays == []
+    assert candle_count(db) == 1
+
+
+def test_another_exception_after_a_ban_is_not_restarted_into_it(
+    db: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def behaviour(*, stop: asyncio.Event, emit: Callable[[str], None]) -> None:
+        rec.pauses[0].record_banned()  # the open interest task got the 418; this task fails for another reason
+        raise RuntimeError("boom")
+
+    stub_task(monkeypatch, rec, behaviour)
+    delays: list[int] = []
+    fake_restart_wait(monkeypatch, delays)
+    assert run_cli(db, rec, TABLE, until=lambda: bool(rec.pauses) and rec.pauses[0].stopped) == 0
+    assert "not restarted (extension requests are stopped for this run)" in capsys.readouterr().err
+    assert rec.events.count("task") == 1 and delays == []
+
+
+def test_a_restart_waits_for_a_running_pause_first(db: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def behaviour(*, stop: asyncio.Event, emit: Callable[[str], None]) -> None:
+        rec.pauses[0].record_rate_limited(900_000)
+        raise RuntimeError("boom")
+
+    stub_task(monkeypatch, rec, behaviour)
+    delays: list[int] = []
+    fake_restart_wait(monkeypatch, delays)
+    assert run_cli(db, rec, TABLE, until=lambda: len(delays) >= 2) == 0
+    assert delays[0] == 60_000 and delays[1] > 60_000  # the pause outlasts the backoff: one more wait before the run
+    assert rec.events.count("task") == 1
 
 
 def test_a_task_that_ignores_stop_is_cancelled_after_the_grace_and_the_run_still_exits(

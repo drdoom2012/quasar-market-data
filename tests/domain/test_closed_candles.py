@@ -5,6 +5,7 @@ from quasar_market_data.domain.closed_candles import (
     DEFAULT_PUBLICATION_DELAY_MS,
     ClosedCandleSelection,
     InvalidCandle,
+    describe_invalid,
     is_closed_eligible,
     select_closed_candles,
 )
@@ -140,3 +141,26 @@ def test_non_int_lower_bound_is_rejected() -> None:
 
 def test_default_publication_delay_matches_adr() -> None:
     assert DEFAULT_PUBLICATION_DELAY_MS == 15_000
+
+
+def test_describe_invalid_names_the_series_the_slot_and_every_rule_on_one_line() -> None:
+    broken = candle_at(OPEN_MS, high="98", low="99")  # high below open, close and low: several violations
+    item = InvalidCandle(candle=broken, violations=validate_candle(broken))
+    text = describe_invalid(item)
+    key = broken.key
+    assert text.startswith(
+        f"invalid candle symbol={key.symbol} timeframe={key.timeframe.label} open_time_ms={OPEN_MS} "
+    )
+    assert "\n" not in text and "  " not in text
+    codes = [violation.code.value for violation in item.violations]
+    assert len(codes) >= 2 and all(code in text for code in codes)
+    assert [text.index(code) for code in codes] == sorted(text.index(code) for code in codes)  # the validator's order
+    assert all(f"({violation.field})" in text for violation in item.violations)
+
+
+def test_describe_invalid_is_deterministic_for_equal_findings() -> None:
+    first = candle_at(OPEN_MS, high="98", low="99")
+    second = candle_at(OPEN_MS, high="98", low="99")
+    assert describe_invalid(InvalidCandle(first, validate_candle(first))) == describe_invalid(
+        InvalidCandle(second, validate_candle(second))
+    )

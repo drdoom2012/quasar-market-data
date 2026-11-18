@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from quasar_market_data.collector.candle_writer import CandleWriteNotStored, CandleWriteOutcomeUnknown
+from quasar_market_data.collector.candle_writer import CandleWriteBusy, CandleWriteNotStored, CandleWriteOutcomeUnknown
 from quasar_market_data.collector.collection_loop import (
     FatalLoopError,
     LoopConfig,
@@ -16,8 +16,8 @@ from quasar_market_data.collector.collection_loop import (
     SymbolResult,
     run_collection_loop,
 )
-from quasar_market_data.collector.kline_source import SourceError
-from quasar_market_data.collector.rate_limiter import RateLimitedSource, RateLimiter
+from quasar_market_data.collector.kline_source import SourceError, SourceRateLimited
+from quasar_market_data.collector.rate_limiter import RateLimitedSource, RateLimiter, RateLimitPause
 from quasar_market_data.domain.schedule import next_wake_ms
 from quasar_market_data.domain.server_time import ServerTimeObservation
 from quasar_market_data.domain.timeframe import Timeframe
@@ -388,6 +388,76 @@ def test_a_write_not_stored_within_the_readability_bound_is_a_failed_attempt_and
     run(scenario)
 
 
+def test_a_busy_write_is_a_failed_attempt_and_retried_not_a_fatal_error() -> None:
+    async def scenario() -> None:
+        h = Harness(sink=ControlledSink(raises=[CandleWriteBusy("database busy; rolled back, nothing was written")]))
+        h.start()
+        await h.t.until_waiting(1)
+        await h.t.advance(1000)  # attempt 2 writes
+        await h.t.settle()
+        h.stop.set()
+        assert await h.task == LoopExit(())  # the loop ended by the stop, not by a FatalLoopError
+        result = h.rounds[0].results[0]
+        assert (result.outcome, result.attempts) == (SymbolOutcome.COLLECTED, 2)
+
+    run(scenario)
+
+
+def test_a_429_stops_the_candle_requests_of_the_round_and_of_the_next_rounds_until_the_pause_ends() -> None:
+    async def scenario() -> None:
+        symbols = ("A", "B", "C", "D", "E", "F")
+        h = Harness(symbols, max_concurrency=2)
+        h.source.errors["A"] = SourceRateLimited("429", retry_after_ms=0, banned=False)
+        h.source.errors["B"] = SourceRateLimited("429", retry_after_ms=0, banned=False)
+        pause = RateLimitPause(h.t)
+        inner = h.source
+        h.source = RateLimitedSource(inner, RateLimiter(0, h.t, h.t.sleep), pause)  # type: ignore[assignment]
+        h.start()
+        await h.until_rounds(1)
+        round_one = h.rounds[0]
+        assert len(inner.klines_calls) <= 2  # the requests already granted; every later symbol sent nothing
+        assert {r.outcome for r in round_one.results} == {SymbolOutcome.GAVE_UP}
+        assert all(r.attempts == 1 for r in round_one.results)  # not six attempts each
+        calls = len(inner.klines_calls)
+
+        await h.advance_to_next_boundary()  # five minutes later the one-minute pause is over
+        await h.until_rounds(2)
+        assert len(inner.klines_calls) > calls  # the probe: asked again
+        h.stop.set()
+        await h.task
+
+    run(scenario)
+
+
+def test_after_a_pause_a_still_running_ban_costs_one_request_not_a_round() -> None:
+    """INV-157: the first request after the pause is the single server-time refresh; its 418 pauses everything again."""
+
+    async def scenario() -> None:
+        symbols = ("A", "B", "C", "D")
+        h = Harness(symbols, max_concurrency=3)
+        for symbol in symbols:
+            h.source.errors[symbol] = SourceRateLimited("429", retry_after_ms=0, banned=False)
+        inner = h.source
+        pause = RateLimitPause(h.t)
+        h.source = RateLimitedSource(inner, RateLimiter(0, h.t, h.t.sleep), pause)  # type: ignore[assignment]
+        h.start()
+        await h.until_rounds(1)  # a 429 on klines: the one-minute pause
+        inner.errors.clear()
+        inner.time_error = SourceRateLimited("418", retry_after_ms=0, banned=True)  # the ban is still running
+        klines_before, time_before = len(inner.klines_calls), inner.time_calls
+
+        await h.advance_to_next_boundary()  # five minutes later: the pause is over, the cached time is stale
+        await h.until_rounds(2)
+        assert inner.time_calls - time_before == 1  # one refresh, shared by every symbol
+        assert len(inner.klines_calls) == klines_before  # no candle request went out
+        assert {r.outcome for r in h.rounds[1].results} == {SymbolOutcome.GAVE_UP}
+        assert all(r.attempts == 1 for r in h.rounds[1].results)
+        h.stop.set()
+        await h.task
+
+    run(scenario)
+
+
 def test_unknown_write_then_source_error_then_stop_stays_flagged() -> None:
     async def scenario() -> None:
         h = Harness(sink=ControlledSink(raises=[CandleWriteOutcomeUnknown("unknown")]))
@@ -613,6 +683,23 @@ def test_first_round_limit_is_computed_from_the_clock_at_each_attempt() -> None:
         assert h.source.limits[-1] == ("A", 100)
         h.stop.set()
         await h.task
+
+    run(scenario)
+
+
+def test_a_clock_that_stepped_back_past_the_oldest_wanted_slot_does_not_end_the_run() -> None:
+    """F-13: the pre-start reconcile read the clock, then the clock stepped back (NTP): round one must go on."""
+
+    async def scenario() -> None:
+        h = Harness()
+        await honouring(h)
+        h.run_kwargs["first_round_wanted_from"] = {"A": F0 + 5 * TF_MS}  # newer than the current slot of the clock
+        h.start()
+        await h.until_rounds(1)
+        assert h.source.limits == [("A", 100)]  # the configured limit, not an exception
+        assert [r.outcome for r in h.rounds[0].results] == [SymbolOutcome.COLLECTED]
+        h.stop.set()
+        assert await h.task == LoopExit(())
 
     run(scenario)
 

@@ -20,14 +20,16 @@ request is made, nothing is written), ``3`` when a re-delivered row differed fro
 ``run`` also collects open interest when the configuration has an enabled ``[open_interest]`` table (ADR-0003, OI-4):
 one extra asyncio task, started after round one and its post-check, with its own client, writer and budget, and the process-wide ExtensionPause. It
 never changes the exit status: whatever happens to it is printed as ``oi-warning`` / ``oi-error`` lines (stderr) and
-``oi-round`` / ``oi-reconcile`` / ``oi-catchup`` / ``oi-measurement`` lines (stdout), and ends only that task. Without
+``oi-round`` / ``oi-reconcile`` / ``oi-catchup`` / ``oi-measurement`` lines (stdout). An exception ends only that run of the task: it
+is started again after a backoff (ADR-0003 A-8), a ``418`` ends it for good. Without
 the table (or with ``enabled = false``) no open interest client, writer, task or candle hook is created and the output is unchanged.
 
 ``fetch-once`` fetches the most recent klines of one symbol, stores the confirmed closed candles and reports
 what happened. Exit codes keep apart what is known about persistence:
 
 * ``0`` every eligible candle stored, nothing invalid or conflicting;
-* ``3`` eligible candles stored, but invalid candles or conflicts were found (reported on stdout);
+* ``3`` eligible candles stored, but invalid candles or conflicts were found (reported on stdout; every invalid candle is
+  described with its rules, at most 20);
 * ``1`` failure after which nothing was written, with certainty;
 * ``4`` the write's outcome is unknown (the batch is stored completely or not at all; re-run to reconcile);
 * ``130`` interrupted: whether the last batch was stored is unknown;
@@ -60,7 +62,7 @@ import signal
 import sqlite3
 import sys
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from importlib.metadata import version
@@ -94,7 +96,7 @@ from quasar_market_data.collector.collection_loop import (
     SymbolOutcome,
     run_collection_loop,
 )
-from quasar_market_data.collector.extension_pause import ExtensionPause
+from quasar_market_data.collector.extension_pause import ExtensionPause, ExtensionPaused, ExtensionStopped
 from quasar_market_data.collector.fetch_funding_rate_once import (
     DEFAULT_HOURS,
     MAX_HOURS,
@@ -125,9 +127,13 @@ from quasar_market_data.collector.funding_rate_writer import FundingRateWriteOut
 from quasar_market_data.collector.kline_source import KlineSource, SourceError
 from quasar_market_data.collector.open_interest_budget import OpenInterestBudget
 from quasar_market_data.collector.open_interest_measurements import OpenInterestMeasurements
-from quasar_market_data.collector.open_interest_task import OpenInterestTaskConfig, run_open_interest_task
+from quasar_market_data.collector.open_interest_task import (
+    OpenInterestTaskConfig,
+    run_open_interest_task,
+    sleep_or_stop,
+)
 from quasar_market_data.collector.open_interest_writer import OpenInterestWriteOutcomeUnknown
-from quasar_market_data.collector.rate_limiter import RateLimitedSource, RateLimiter
+from quasar_market_data.collector.rate_limiter import RateLimitedSource, RateLimiter, RateLimitPause
 from quasar_market_data.collector.reconcile_reader import (
     ReadGuard,
     ReconcileError,
@@ -135,8 +141,9 @@ from quasar_market_data.collector.reconcile_reader import (
     expected_target,
     reconcile,
 )
+from quasar_market_data.collector.task_supervisor import Wait, supervise
 from quasar_market_data.config.settings import DEFAULT_CONFIG_PATH, ConfigError, Settings, load_settings
-from quasar_market_data.domain.closed_candles import DEFAULT_PUBLICATION_DELAY_MS
+from quasar_market_data.domain.closed_candles import DEFAULT_PUBLICATION_DELAY_MS, describe_invalid
 from quasar_market_data.domain.funding_rate import DEFAULT_FUNDING_RATE_PUBLICATION_DELAY_MS
 from quasar_market_data.domain.funding_rate_capacity import DEFAULT_BUDGET_PER_5MIN as DEFAULT_FUNDING_BUDGET_PER_5MIN
 from quasar_market_data.domain.open_interest import DEFAULT_OPEN_INTEREST_PUBLICATION_DELAY_MS
@@ -318,6 +325,10 @@ def _print_report(config: FetchOnceConfig, report: FetchOnceReport) -> int:
         f"inserted={write.inserted if write else 0} duplicates={write.duplicates if write else 0} "
         f"conflicts={conflicts} pending={len(selection.pending)} invalid={len(selection.invalid)}"
     )
+    for item in selection.invalid[:MAX_INVALID_FETCH_ONCE]:
+        print(describe_invalid(item))  # findings are reported on stdout (exit code 3)
+    if len(selection.invalid) > MAX_INVALID_FETCH_ONCE:
+        print(f"... and {len(selection.invalid) - MAX_INVALID_FETCH_ONCE} more")
     if reason is not None:
         _error(f"error: server time is untrusted ({reason.value}); no candle was confirmed and nothing was written")
         return EXIT_FAILED
@@ -414,6 +425,22 @@ def run_exit_code(outcome: LoopExit | FatalLoopError) -> int:
     return 0 if isinstance(outcome, LoopExit) else EXIT_FAILED
 
 
+MAX_INVALID_PER_SYMBOL = 5  # lines per symbol and round, per backfill slice
+MAX_INVALID_FETCH_ONCE = 20
+
+
+def _warn_invalid(lines: Sequence[str], limit: int, owner: str, *, total: int | None = None) -> None:
+    """The invalid closed candles of one symbol as ``warning:`` lines on stderr, at most ``limit``, then one overflow.
+
+    ``total`` is the count when ``lines`` holds only the first ones (a backfill slice keeps five of them).
+    """
+    for line in lines[:limit]:
+        _error(f"warning: {line}")
+    more = (len(lines) if total is None else total) - limit
+    if more > 0:
+        _error(f"warning: {owner}: ... and {more} more")
+
+
 def _print_round(report: RoundReport) -> None:
     counts = Counter(result.outcome for result in report.results)
     target = "none" if report.target_open_ms is None else str(report.target_open_ms)
@@ -432,6 +459,8 @@ def _print_round(report: RoundReport) -> None:
             f" idle_overrun_ms={report.idle_overrun_ms} skipped_rounds={report.skipped_rounds}"
             f" clock_step_ms={report.clock_step_ms}"
         )
+    for result in report.results:
+        _warn_invalid(result.invalid_detail, MAX_INVALID_PER_SYMBOL, f"invalid candles of {result.symbol}")
     for result in report.results:
         plain = result.outcome in (SymbolOutcome.COLLECTED, SymbolOutcome.NOTHING_EXPECTED)
         if plain and not result.conflict_open_times:
@@ -464,6 +493,12 @@ def _print_slice(report: SliceReport) -> None:
     )
     if report.reason is not None:  # stderr, so the documented stdout line keeps its format
         _error(f"warning: backfill symbol={report.symbol} status={report.status.value} reason={report.reason}")
+    _warn_invalid(
+        report.invalid_detail,
+        MAX_INVALID_PER_SYMBOL,
+        f"backfill symbol={report.symbol} invalid candles",
+        total=report.invalid,
+    )
 
 
 def _report_suspension(consecutive: int, idle_overrun_ms: int) -> None:
@@ -645,6 +680,29 @@ async def _wait_for_event_or_stop(event: asyncio.Event, stop: asyncio.Event) -> 
     return not event.is_set()
 
 
+_NS_PER_MS = 1_000_000
+
+
+def _restart_wait(sleep: Sleep) -> Wait:
+    """The supervisor's backoff: ``sleep`` raced with ``stop``; a function of its own so that tests can replace it."""
+
+    async def wait(ms: int, stop: asyncio.Event) -> bool:
+        return await sleep_or_stop(sleep, ms, stop)
+
+    return wait
+
+
+def _pause_remaining_ms(pause: ExtensionPause) -> int:
+    """The time a running 429 pause still forbids requests (0 when none runs, or after a 418, which ends tasks)."""
+    try:
+        pause.check()
+    except ExtensionPaused as paused:
+        return paused.remaining_ms
+    except ExtensionStopped:
+        return 0
+    return 0
+
+
 async def _open_interest_main(
     oi_run: OpenInterestRun,
     pause: ExtensionPause,
@@ -656,12 +714,17 @@ async def _open_interest_main(
     activity: CandleWriteActivity,
     measurements: OpenInterestMeasurements,
 ) -> None:
-    """The open interest task of ``run``: starts after round one and its post-check, ends only itself (ADR-0003 P-9)."""
-    try:
-        if await _wait_for_event_or_stop(candle_ready, stop):
-            return
-        config = oi_run.config
-        budget = OpenInterestBudget(config.budget_per_5min, clock, sleep)
+    """The open interest task of ``run``: starts after round one and its post-check; supervised (ADR-0003 P-9, A-8).
+
+    An exception that ends one run starts the task again after a backoff, unless it is a 418 (``ExtensionStopped``,
+    a designed end). The budget lives outside the runs: a new one would forget the starts still inside Binance's window.
+    """
+    if await _wait_for_event_or_stop(candle_ready, stop):
+        return
+    config = oi_run.config
+    budget = OpenInterestBudget(config.budget_per_5min, clock, sleep)
+
+    async def once() -> None:
         async with AsyncExitStack() as stack:
             source = await oi_run.open_source(budget, pause, clock, on_hist_request=measurements.record_request)
             stack.push_async_callback(_close_quietly, "the open interest client", source.close)
@@ -670,8 +733,18 @@ async def _open_interest_main(
             await run_open_interest_task(
                 source, writer, db, config, budget, activity, clock, sleep, stop, _emit_open_interest_line, measurements
             )
-    except Exception as error:  # noqa: BLE001 - the candle loop is not informed; CancelledError is not an Exception
-        _error(f"oi-error task stopped: {type(error).__name__}: {error}")
+
+    await supervise(
+        "oi",
+        once,
+        clock=clock,
+        wait=_restart_wait(sleep),
+        stop=stop,
+        emit=_error,
+        designed_ends=(ExtensionStopped,),
+        ended_by_state=lambda: pause.stopped,
+        extra_wait_ms=lambda: _pause_remaining_ms(pause),
+    )
 
 
 async def _funding_rate_main(
@@ -685,12 +758,13 @@ async def _funding_rate_main(
     activity: CandleWriteActivity,
     measurements: FundingRateMeasurements,
 ) -> None:
-    """The funding rate task of ``run``: starts after round one and its post-check, ends only itself (ADR-0004 P-9)."""
-    try:
-        if await _wait_for_event_or_stop(candle_ready, stop):
-            return
-        config = funding_run.config
-        limiter = FundingRateLimiter(config.budget_per_5min, clock, sleep)
+    """The funding rate task of ``run``: starts after round one and its post-check; supervised (ADR-0004 P-9, A-8)."""
+    if await _wait_for_event_or_stop(candle_ready, stop):
+        return
+    config = funding_run.config
+    limiter = FundingRateLimiter(config.budget_per_5min, clock, sleep)
+
+    async def once() -> None:
         async with AsyncExitStack() as stack:
             source = await funding_run.open_source(limiter, pause, clock)
             stack.push_async_callback(_close_quietly, "the funding rate client", source.close)
@@ -699,8 +773,18 @@ async def _funding_rate_main(
             await run_funding_rate_task(
                 source, writer, db, config, limiter, pause, clock, sleep, stop, _emit_funding_line, measurements
             )
-    except Exception as error:  # noqa: BLE001 - the candle loop is not informed; CancelledError is not an Exception
-        _error(f"funding-error task stopped: {type(error).__name__}: {error}")
+
+    await supervise(
+        "funding",
+        once,
+        clock=clock,
+        wait=_restart_wait(sleep),
+        stop=stop,
+        emit=_error,
+        designed_ends=(ExtensionStopped,),
+        ended_by_state=lambda: pause.stopped,
+        extra_wait_ms=lambda: _pause_remaining_ms(pause),
+    )
 
 
 async def _finish_open_interest(task: "asyncio.Task[None]", stop: asyncio.Event, grace_ms: int) -> None:
@@ -800,7 +884,8 @@ async def _reconcile_and_collect(
         stack.push_async_callback(_close_quietly, "the exchange client", source.close)
         writer = await AsyncCandleWriter.open(db, wall_ms=clock.wall_ms)
         stack.push_async_callback(close_writer, writer)
-        limited = RateLimitedSource(source, RateLimiter(min_interval_ms, clock, sleep))
+        # one pause for every candle request of this process (plan CR-3): after a 429 or 418 nothing is sent until it ends
+        limited = RateLimitedSource(source, RateLimiter(min_interval_ms, clock, sleep), RateLimitPause(clock))
         backfiller = (
             None
             if backfill is None

@@ -217,9 +217,10 @@ isolation are kept apart.
 - Open interest runs as its own asyncio task in the Collector process, started **after** the candle loop's first
   round and its post-check have finished, so the candle restart catch-up runs undisturbed. Candle startup never
   waits for any open interest work.
-- Any exception in the open interest task, including one it considers fatal, stops **only** that task. It logs the
-  error and exits; it is not restarted inside the process (a restart of the process restarts it). The candle loop is
-  not cancelled or informed.
+- Any exception in the open interest task, including one it considers fatal, stops **only** that run of the task and
+  never cancels, informs or delays the candle loop. *Amended by A-8 (2026-11-17):* the run is logged and the task is
+  started again in the process after a backoff (60 s, doubling to 30 min); only a `418` (`ExtensionStopped`) ends it
+  for good. Before A-8 the task was not restarted inside the process (a restart of the process restarted it).
 - The reverse does not hold: a candle fatal error ends the Collector process [C `collection_loop.py`,
   `FatalLoopError`] and therefore open interest too. Restart reconcile (P-12) recovers both.
 - The API cannot see the Collector's in-process state. A stopped open interest task becomes visible **through the
@@ -668,8 +669,8 @@ give the same plan):
   outcome adds nothing. Nothing is remembered between process runs except the stored rows, so a restart simply
   re-derives the holes.
 - **Errors:** a page that fails (network, `SourceError`, parse error, write failure) is retried at most 3 times in
-  the same process run with doubling backoff (1, 2, 4 rounds). After that its series' catch-up is suspended until
-  restart and logged. A `429`/`418` pauses all pages (P-10).
+  the same task run with doubling backoff (1, 2, 4 rounds). After that its series' catch-up is suspended until
+  restart (of the process or, since A-8, of the task) and logged. A `429`/`418` pauses all pages (P-10).
 - **Progress per cycle** re-derives the holes from the stored rows at the start of every idle window, like the
   candle backfill [C S16], so a hole filled by a round is never requested again.
 - **Bound:** a fresh 29-day catch-up is 17 pages per series: 170 pages for 10 symbols (one idle window at the
@@ -687,7 +688,7 @@ for again in every idle window. Rule [P], in process memory only, no new table:
 - A slot is **tried** when a page that covers it succeeds (a valid response, all of its transactions committed) and the slot is
   still absent afterwards. Errors are not tries (they follow the error rule above).
 - After the 1st try a slot waits **1 h**, after the 2nd **6 h**; after the **3rd** try it is not requested again
-  **in this process run**. A page may span cooling slots between expired ones; they are fetched incidentally (and
+  **in this task run** (A-8: a task restarted in the process starts a new run). A page may span cooling slots between expired ones; they are fetched incidentally (and
   stored if present), but their try count and cooldown do not change. It stays `missing`
   in coverage until it leaves the horizon and becomes `no_longer_recoverable` (P-7). It is never recorded as
   unavailable, never filled, and nothing is written to the database about it.
@@ -695,7 +696,7 @@ for again in every idle window. Rule [P], in process memory only, no new table:
   symbol ascending), so the plan stays deterministic given the stored rows, the clock and the earlier responses.
 - The memory is kept as runs of consecutive slots per series with a try count and a next-allowed time, so it is
   bounded by the number of distinct holes (at most `H` / 5 min = 8 352 slots per series).
-- **Restart** clears the memory: every hole within the horizon gets one new try at most per restart, which is
+- **Restart** (of the process or, since A-8, of the task) clears the memory: every hole within the horizon gets one new try at most per restart, which is
   bounded by the catch-up budget and needs no stored state. A crash loop therefore costs at most one catch-up per
   start, within the budget.
 - The Collector logs, per idle window, the number of slots that reached 3 tries in this run, per series. This
@@ -896,7 +897,7 @@ the range `100..700` and the shipped 640, and updates INV-081 to four slots.
   and the overview shows them as `frozen` (A-7).
 - The reserve is shared, so under a broad outage the symbols early in sorted order are retried and the rest wait for
   their next request or the backfill; after a slow round the next idle window gets no backfill (P-10).
-- Holes Binance does not serve cost at most three requests per process run each, plus one per restart (P-12).
+- Holes Binance does not serve cost at most three requests per task run each, plus one per restart of the task or of the process (P-12; A-8: a task run is now also what an in-process restart starts).
 - Open interest writes can be delayed or dropped for a round in favour of candle writes; they are fetched again
   (P-9).
 - Measurement debt: one machine, 7 boundaries, three symbols, one afternoon, a 32-minute recheck. The soak test
@@ -1141,3 +1142,21 @@ were throwaway in the session scratchpad and are not in the repository.
      the endpoints and their fields, the candle path, funding rate (its own budget, limiter and two slots),
      `ExtensionPause`, `R = 50`, `round_offset_ms`, `publication_delay_ms`, `lag_threshold_ms` and `fetch-oi-once`.
      `make bench-oi-write` and `make bench-health-oi` are re-run at 522 series and four slots, not changed.
+- **Amendment A-8** (2026-11-17, approved by the user in answer to code review finding CR-4 of the same day; plan
+  `docs/superpowers/plans/2026-11-17-code-review-fixes.md`, follow-up F-16): **the open interest task is restarted
+  in the process.** Before A-8 an exception that left `run_open_interest_task` was printed as one `oi-error` line and the
+  task ended for good, so a transient failure froze the dataset until someone read the log or `/health/ingest` went stale.
+  Now `supervise` (`collector/task_supervisor.py`, a generic leaf) starts the task again after `min(60 s x 2^(k-1), 30 min)`,
+  `k` counting consecutive failures (a run of one hour or more resets it): the line is
+  `oi-error task stopped: <Type>: <message>; restart <n> in <s> s` followed by the traceback on stderr, and the
+  measurements of the failed run are emitted first. **Unchanged:** the candle loop is neither cancelled, informed nor
+  delayed, and the exit status of `run` stays the candle loop's; the task starts after round one and its post-check, once;
+  no schema, no API change. **Designed ends stay ends:** a `418` (`ExtensionStopped`, also when it was received by the
+  funding task: the shared `ExtensionPause` is `stopped`) ends the task for good, and no restart is made while the pause is
+  `stopped`; a running `429` pause is waited out before a restart. A `429` or `418` while loading the markets at
+  start is recorded in the pause (it used to be a plain `SourceError`). **What a restart keeps and resets:** the budget
+  object lives outside the runs, so the starts still inside Binance's 5-minute window are remembered; the client, the
+  writer, the try book ("asked at most three times per run") and the page suspensions are new, so holes that Binance does
+  not serve are probed again at each restart, bounded by the backfill gate. A permanent failure (a wrong data URL, a
+  programming error) restarts every 30 minutes, loudly: each start costs one `exchangeInfo` and a read-only reconcile.
+  Still open (F-16): no durable record or heartbeat of the task's state (a schema change, the user's decision).

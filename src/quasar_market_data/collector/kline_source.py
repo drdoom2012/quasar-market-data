@@ -18,6 +18,27 @@ class SourceError(Exception):
     """The exchange could not supply the requested data, or the adapter refused the request."""
 
 
+class SourceRateLimited(SourceError):
+    """Binance answered HTTP 429 or 418 (or another rate-limit answer); ``retry_after_ms`` is its ``Retry-After`` or 0.
+
+    ``banned`` is true for a 418 (an IP ban). The loop gives the symbol up at once and ``RateLimitPause`` stops every
+    candle request for a while: more requests during a ban can only lengthen it.
+    """
+
+    def __init__(self, message: str, *, retry_after_ms: int, banned: bool) -> None:
+        super().__init__(message)
+        self.retry_after_ms = retry_after_ms
+        self.banned = banned
+
+
+class SourcePaused(SourceError):
+    """No request was sent: a pause after a 429 or 418 is running; ``remaining_ms`` is the time left (rounded up)."""
+
+    def __init__(self, remaining_ms: int) -> None:
+        super().__init__(f"candle requests are paused after a 429/418 for another {remaining_ms} ms")
+        self.remaining_ms = remaining_ms
+
+
 class KlineSource(Protocol):
     async def fetch_server_time(self) -> ServerTimeObservation: ...
 

@@ -583,6 +583,24 @@ def test_an_unusable_writer_ends_the_task(tmp_path: Path) -> None:
     run(scenario)
 
 
+def test_the_measurements_of_a_run_that_ends_on_an_exception_are_emitted_with_their_own_window(tmp_path: Path) -> None:
+    """Review of CR-4: the supervisor restarts the task, so a failed run must not take its window's samples with it."""
+
+    async def scenario() -> None:
+        rig = await make_rig(tmp_path, symbols=("BTC/USDT:USDT",), recording=True)
+        rig.measurements.record_busy()
+        assert isinstance(rig.writer, RecordingWriter)
+        rig.writer.errors = [page_error(OpenInterestWriteError("writer is closed"))]
+        rig.start()
+        assert rig.task is not None
+        with pytest.raises(OpenInterestWriterUnusable):
+            await asyncio.wait_for(rig.task, 5)
+        (line,) = rig.lines_with("oi-measurement")
+        assert "busy=1" in line and "window_s=" in line
+
+    run(scenario)
+
+
 def test_an_hourly_measurement_line_appears_and_the_counters_reset(tmp_path: Path) -> None:
     async def scenario() -> None:
         rig = await make_rig(tmp_path, symbols=("BTC/USDT:USDT",))

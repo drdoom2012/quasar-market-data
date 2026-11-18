@@ -161,7 +161,9 @@ def test_collector_writes_and_the_api_process_reads(
     assert status == 200
     assert body["scope"] == "stored_series"
     assert body["series_count"] == 1
-    assert body["status"] == "behind"  # the stored candles are older than the lag threshold against the host clock
+    assert body["stale"] == 1  # the stored candles are older than the lag threshold against the host clock
+    assert body["universe"]["missing_count"] > 0  # the other configured symbols have no row yet (CR-6)
+    assert body["status"] == "degraded"  # ... which hides `behind` in the status, not in the counts
     status, _headers, body = get(server.port)
     assert status == 200
     assert [c["open_time_ms"] for c in body["candles"]] == [slot(0), slot(1), slot(2)]

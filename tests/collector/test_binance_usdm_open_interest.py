@@ -66,6 +66,7 @@ class FakeExchange:
         self.time_response: object = {"serverTime": AS_OF}
         self.errors: list[BaseException] = []  # the next calls raise these, in order
         self.error_always: BaseException | None = None
+        self.load_error: BaseException | None = None  # raised by load_markets (at open)
         self.hold = False  # calls wait on ``release`` until it is set
         self.delay_ms = 0  # ManualTime ms every call takes (needs a clock)
         self.release = asyncio.Event()
@@ -78,6 +79,8 @@ class FakeExchange:
 
     async def load_markets(self) -> None:
         self.calls.append(("load_markets", None))
+        if self.load_error is not None:
+            raise self.load_error
 
     async def _call(self, name: str, params: Any, answer: Callable[[], object]) -> object:
         self.calls.append((name, params))
@@ -653,6 +656,43 @@ def test_418_on_the_time_request_also_bans() -> None:
             await source.fetch_server_time()
         with pytest.raises(ExtensionStopped):
             await hist(source)
+
+    run(scenario)
+
+
+def test_a_418_while_loading_the_markets_is_recorded_as_a_ban_and_raises_stopped() -> None:
+    async def scenario() -> None:
+        rig = Rig()
+        rig.exchange.load_error = ddos(418)
+        with pytest.raises(ExtensionStopped):
+            await rig.open()
+        assert rig.pause.stopped
+        assert rig.exchange.closed  # the client is closed by the failed open
+
+    run(scenario)
+
+
+def test_a_429_while_loading_the_markets_is_recorded_as_a_pause() -> None:
+    async def scenario() -> None:
+        rig = Rig()
+        rig.exchange.load_error = ddos(429)
+        rig.exchange.last_response_headers = {"Retry-After": "900"}
+        with pytest.raises(ExtensionPaused):
+            await rig.open()
+        assert not rig.pause.stopped and rig.pause.paused_until_ns is not None
+        assert rig.pause.paused().remaining_ms == 900_000
+
+    run(scenario)
+
+
+def test_another_error_while_loading_the_markets_stays_a_plain_source_error() -> None:
+    async def scenario() -> None:
+        rig = Rig()
+        rig.exchange.load_error = ccxt.NetworkError("down")
+        with pytest.raises(SourceError) as caught:
+            await rig.open()
+        assert not isinstance(caught.value, (ExtensionStopped, ExtensionPaused))
+        assert not rig.pause.stopped and rig.pause.paused_until_ns is None
 
     run(scenario)
 

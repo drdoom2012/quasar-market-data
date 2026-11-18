@@ -17,7 +17,7 @@ from collections.abc import Sequence
 
 import pytest
 
-from quasar_market_data.api.indicator_engine import compute_function
+from quasar_market_data.api.indicator_engine import compute_function, undefined_function
 from quasar_market_data.domain.indicator_series import SegmentPrices
 from quasar_market_data.domain.indicators import IndicatorSpec
 from tests.indicator_data import Shape, shaped_bars
@@ -187,6 +187,13 @@ def test_flat_run_adx_and_di_read_zero_only_when_the_whole_range_is_flat() -> No
         observed = _last("adx", (("period", 14),), start)
         assert observed == pytest.approx(expected, rel=1e-9), start
         assert all(value > 0.0 for value in observed)
+    # The API withholds exactly the all-zero slots (the zero is not a value): flagged inside the run, not before it.
+    flag = undefined_function(IndicatorSpec("adx", (("period", 14),)))
+    assert flag is not None
+    for start in (FLAT_FROM - 1, FLAT_FROM, 120, 200):
+        assert flag(_slice(_flat_after_move(), start, 300))[-1] is True, start
+    for start in FROZEN_DI:
+        assert flag(_slice(_flat_after_move(), start, 300))[-1] is False, start
 
 
 def test_flat_run_atr_is_zero_and_bbands_collapse() -> None:

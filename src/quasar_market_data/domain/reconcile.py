@@ -135,7 +135,11 @@ def steady_state_limit_needed(publication_delay_ms: int, timeframe_ms: int) -> i
 def attempt_limit(
     *, now_ms: int, oldest_wanted_ms: int | None, timeframe_ms: int, default_limit: int, max_limit: int
 ) -> int:
-    """``min(max_limit, max(default_limit, (F(now) - g) / tf + 1 + margin))``; ``default_limit`` for no ``g``."""
+    """``min(max_limit, max(default_limit, (F(now) - g) / tf + 1 + margin))``; ``default_limit`` for no ``g``.
+
+    ``F(now)`` is the current slot, but never older than ``g``: with a clock behind ``g`` the answer is the number the
+    newest slots need (``1 + margin``) or ``default_limit``, whichever is larger; it never raises for a clock behind ``g``.
+    """
     ensure_timestamp_ms(now_ms, "now_ms")
     _positive(timeframe_ms, "timeframe_ms")
     _positive(default_limit, "default_limit")
@@ -143,9 +147,9 @@ def attempt_limit(
     if oldest_wanted_ms is None:
         return default_limit
     _aligned(oldest_wanted_ms, timeframe_ms, "oldest_wanted_ms")
-    floor_now = now_ms - now_ms % timeframe_ms
-    if oldest_wanted_ms > floor_now:
-        raise ValueError(f"oldest_wanted_ms {oldest_wanted_ms} is newer than the current slot {floor_now}")
+    # A wall clock that stepped back past ``oldest_wanted_ms`` (NTP) is not an error: the limit is only how many
+    # rows to ask for, and whether a row is closed is judged by the server time. The newest slots need the margin only.
+    floor_now = max(now_ms - now_ms % timeframe_ms, oldest_wanted_ms)
     needed = (floor_now - oldest_wanted_ms) // timeframe_ms + 1 + REACH_MARGIN_SLOTS
     return min(max_limit, max(default_limit, needed))
 

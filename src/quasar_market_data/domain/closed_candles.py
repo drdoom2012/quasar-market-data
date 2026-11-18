@@ -34,6 +34,14 @@ class InvalidCandle:
     violations: tuple[Violation, ...]
 
 
+def describe_invalid(item: InvalidCandle) -> str:
+    """One self-contained line for an operator: the series, the slot and every violated rule in the validator's order."""
+    key = item.candle.key
+    rules = "; ".join(f"{violation.code}({violation.field}): {violation.detail}" for violation in item.violations)
+    text = f"invalid candle symbol={key.symbol} timeframe={key.timeframe.label} open_time_ms={key.open_time_ms} {rules}"
+    return " ".join(text.split())
+
+
 @dataclass(frozen=True)
 class ClosedCandleSelection:
     eligible: tuple[ValidatedCandle, ...]

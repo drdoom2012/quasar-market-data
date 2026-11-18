@@ -425,7 +425,9 @@ deployments): nothing else on the IP may call `fundingRate` or `fundingInfo` mor
   concrete risk, and nothing else (no coordinator, no cross-process state; two Collectors on one IP remain excluded
   by architecture §4.1).
 - Candle collection is **not** paused by it and does not read it. A `418` that also bans klines is visible in the candle
-  health fields as today (F-8 is not changed).
+  health fields as today (F-8 is not changed). (Note, 2026-11-17, code review CR-3, which the user asked for: candle
+  collection now has its own pause, `RateLimitPause`, after a `429` or `418` of its own requests; it still does not
+  read `ExtensionPause`, and the two are not shared.)
 - **Amendment A-3 to ADR-0003 (proposed, not applied, open decision O-6):** the open interest task also sets and
   honors `ExtensionPause`. Reason: otherwise a `429` on funding stops funding only, while open interest, which shares
   the IP, keeps sending. Until A-3 is approved and implemented, funding self-pauses and the residual risk is documented.
@@ -992,3 +994,10 @@ were throwaway in the session scratchpad and are not in the repository.
      (ADR-0005 P-2). The deployment follows P-14, schema 3 → 4.
   5. **Unchanged:** the identity, the eligibility, the verified span and its `verified_at_ms` (still read by the caller), the scheduler, the budget, the endpoints. The
      contract gains `readable_by_ms` and `readable_by_unconfirmed` per row (contract §4.1, §6.7.4).
+
+- **Amendment A-8 of ADR-0003 applies to funding as well** (2026-11-17, approved by the user, code review finding
+  CR-4): an exception that leaves `run_funding_rate_task` no longer ends the task for good; it is restarted in the
+  process after the same backoff (60 s, doubling to 30 min) with the same designed end (`ExtensionStopped`) and the
+  same rules (the limiter lives outside the runs, no restart while the shared pause is `stopped`, a running pause is
+  waited out). The funding series suspensions ("cleared by a restart") are cleared by a task restart too. Candle
+  isolation and the exit status are unchanged.

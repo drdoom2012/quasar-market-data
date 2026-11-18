@@ -31,8 +31,12 @@ was found, what is wrong, and a suggested fix. Remove an entry when it is fixed 
 - **No server-time regression check across calls.** `fetch_once` starts every call without the previous accepted
   observation, so ADR-0001 P-4 (server time never regresses) is not checked across the loop's calls. Needs state shared
   between calls.
-- **No long cool-off after Binance 418/429.** Those errors are ordinary retryable `SourceError`s with the short bounded
-  backoff.
+- **Cool-off after Binance 418/429: resolved on 2026-11-17 (plan CR-3, INV-157).** A 429 or 418 gives the symbol up at
+  once and pauses all candle requests (`RateLimitPause`; 60 s for a 429, 300 s for a 418, doubling to 1 hour,
+  `Retry-After` honoured). Still open: (a) `fetch-once` has no pause; (b) a ban at process start meets
+  `load_markets` in `BinanceUsdmSource.open`, which bypasses the pause: the process exits 1 and Docker's restart delay is
+  the only cool-off, one exchangeInfo probe per restart; (c) the candle pause and the extension pause are not shared
+  although the IP weight budget is; sharing them is a decision that touches ADR-0003 A-3 and ADR-0004 P-9.
 - **No hard deadline on a round or on `AsyncCandleWriter.close()`.** The bounds are the attempt count, the CCXT request
   timeout (10 s default, not re-enforced here), the limiter queue and SQLite's `busy_timeout` per lock wait.
 - **Two requests per symbol and attempt** (server time, klines). A shared observation per round would halve it; measure
@@ -86,7 +90,9 @@ was found, what is wrong, and a suggested fix. Remove an entry when it is fixed 
 - **What:** `--publication-delay-ms` is accepted by `fetch-once` with no check against `--limit`; `run` refuses such a
   pair before opening anything.
 
-### F-13. A backward wall-clock step ends the collector
+### F-13. A backward wall-clock step ends the collector — **closed** by CR-7 (2026-11-17)
+
+- **Status: RESOLVED on 2026-11-17 (plan CR-7).** `attempt_limit` no longer raises when the clock is behind the oldest wanted slot; it asks for the configured limit (or the rows the newest slots need). Pinned by `tests/domain/test_reconcile.py::test_a_clock_behind_the_oldest_wanted_slot_gives_the_configured_limit_not_an_error` and `tests/collector/test_collection_loop.py::test_a_clock_that_stepped_back_past_the_oldest_wanted_slot_does_not_end_the_run`. The text below is the original analysis.
 
 - **Where:** `attempt_limit` in `src/quasar_market_data/domain/reconcile.py`.
 - **What:** in round one only, a wall clock that steps back past the oldest wanted slot (roughly one slot, 5 minutes,
@@ -114,6 +120,7 @@ was found, what is wrong, and a suggested fix. Remove an entry when it is fixed 
 ### F-15. "Tried, nothing returned" and back-off are not persisted
 
 - **Where:** `src/quasar_market_data/collector/backfill.py`.
+- **Partly fixed on 2026-11-17 (plan CR-8):** a target that was fully served but had a row pending or invalid in the walk and inserted nothing is now asked again after 12 cycles (one hour) instead of 288, so a one-off is repaired within the hour; while it stays unsettled the wait doubles (12, 24, 48, 96, 192, then the 288 cap), because validation is deterministic. A systemic invalid field can still cost one extra try per target and hour at the start (up to 21 targets per symbol, synchronised), inside the backfill window, and repeats the CR-5 `invalid candle` stderr lines. The text below is the rest, which stays open.
 - **What:** the exhaustion of a target the exchange did not serve (288 cycles), the per-symbol back-off and a
   suspension after repeated idle overruns live in memory, so every restart re-asks: up to `K + 1 = 21` probes per
   symbol per start, at the normal rate-limited backfill rate. The count over many restarts is unbounded; the rate is
@@ -128,6 +135,10 @@ was found, what is wrong, and a suggested fix. Remove an entry when it is fixed 
   endpoint, heartbeat or status table; a stopped Collector shows only as `stale` series in `/health/ingest`, which
   cannot name the cause. A heartbeat needs a schema change (the user's decision). Process supervision (restart policy,
   container health) belongs to S21.
+- **2026-11-17 (code review CR-4, ADR-0003 A-8):** an open interest or funding task that stops on an exception is now
+  restarted in the process and logged with its traceback, so a failed extension task no longer stays dead silently (a `418` still ends it for good, by design, logged once). Still
+  open: the Collector has no durable record, heartbeat or status table of its own (a schema change, the user's
+  decision), and `/health/ingest` still cannot name the cause of a stale series.
 - **S21 (2026-10-29):** `compose.yaml` adds `restart: unless-stopped` and a healthcheck that only checks that the
   Collector's main process exists. Neither is a health signal of ingestion: a dead main process already stops the
   container, Docker does not restart an unhealthy container, and a stuck or idle Collector stays `healthy`. Still open.
@@ -135,8 +146,13 @@ was found, what is wrong, and a suggested fix. Remove an entry when it is fixed 
 ### F-17. The `/health/ingest` read cost: accepted at 600 series, the rest unmeasured
 
 - **Where:** `src/quasar_market_data/api/health_reader.py`, `tests/api/bench_health.py`.
-- **What:** the read does two primary-key seeks per series (the next series and its newest candle), pinned by a test
-  that the work does not grow with rows per series. Measured by the builder on 2026-10-28 with `make bench-health`
+- **What:** the read does two primary-key seeks per series (the next series and its newest candle) and, since CR-6, one
+  `LIMIT 1` probe of the candle conflict index, pinned by a test that the work does not grow with rows per series
+  (also with 30 old conflicts on one series) and by an EXPLAIN test of the probe. Measured on 2026-11-18 (macOS, SQLite
+  3.53.1, page cache warm, 600 candle series of 300 rows, no candle conflicts seeded) with `make bench-health-oi`: the
+  whole handler took a median 4.1 ms with open interest off, 6.6 ms with it on and 8.6 ms with open interest and funding on
+  (max 11.4 ms; the 250 ms line holds). The smoke profile of `make bench-health` (20 series, 20 old conflicts each) keeps
+  its steps per series equal to the baseline. `make bench-health PROFILE=target` (60 million rows) was not run. Measured by the builder on 2026-10-28 with `make bench-health`
   (SQLite 3.53.4, Python 3.12.5, page cache not dropped, so not a cold-disk figure):
 
   | Profile | Rows | Steps per series (tiny db: 75.6) | Snapshot, max of 10 reads | Whole handler, max of 5 |
@@ -179,6 +195,8 @@ was found, what is wrong, and a suggested fix. Remove an entry when it is fixed 
 ## From S18 (`GET /v1/indicators`)
 
 ### F-20. RSI reads "0" where it is undefined (0/0), and the value depends on `start`
+
+- **Status: RESOLVED on 2026-11-17 (plan CR-1, decision CR-1 of the contract, option (a)).** A 0/0 point has `values: null` and `reason: "undefined"` (contract 6.3.2, 6.3.6); `adx` and both DI are covered too (their rule also catches a range without directional movement, which the ATR-only rule of the analysis below misses). The text below is the original analysis. ADX and both DI stay undefined for `warmup_slots` slots after a run that is flat from the anchor (TA-Lib feeds its 0/0 into ADX as DX = 0). Residual, not detected: RSI with `period` 2 (about 35 slots of arbitrary numbers after about 1050 equal closes, before both averages are exactly zero) and `period` 3 (from about 1790 equal closes the value drifts and ends at 50). Tests: `tests/api/test_indicator_undefined.py`, `tests/api/test_indicators_endpoint.py::test_flat_range_after_movement_is_undefined_only_when_the_whole_range_is_flat`.
 
 - **Where:** `src/quasar_market_data/api/indicator_engine.py`, pinned by `tests/api/test_indicator_engine.py::test_r5_constant_closes` and `tests/api/test_indicators_endpoint.py::test_flat_range_after_movement_reads_zero_only_when_the_whole_range_is_flat`.
 - **What (observed on the locked build, ta-lib 0.8.2, C library 0.8.1; the TA-Lib source was not consulted):** TA-Lib returns exactly `0.0` only when the average gain and the average loss are BOTH exactly zero over the whole computation range from the anchor to that point (the 0/0 case, where RSI is undefined). A market that turns flat after moving keeps its last RSI ratio (for example 10.687 stayed flat over 2000 constant slots). So one slot can read `"0"` or about 64 depending on `start`: with RSI(2), closes moving up to the slot before `s` and constant from `s`, slot `s+50` reads `"63.953414949372856"` for `start=s`, `"63.955521365130394"` for `start=s+10`, `"0"` for `start=s+21` and `"0"` for `start=s+40`. A consumer must not read `"0"` as a market statement (oversold or otherwise). For the 0/0 case this contradicts the 'slightly different (observed below 0.01 RSI points)' sentence of contract 6.3.6.
@@ -231,3 +249,8 @@ was found, what is wrong, and a suggested fix. Remove an entry when it is fixed 
   - **The publication delay in force when a row was written**, so the consumer can check its own delay against it.
 - **Fix:** each needs its own request, contract section and approval.
 
+### F-26. After a backward wall-clock step round one asks for fewer rows than the oldest wanted slots need
+
+- **Where:** `domain/reconcile.py` (`attempt_limit`), `collector/collection_loop.py` (round one), `collector/cli.py` (the pre-start read).
+- **What (CR-7, 2026-11-17):** since a wall clock behind the oldest wanted slot no longer ends the Collector (F-13), round one asks for `max(configured limit, 1 + margin)` rows. The server's clock did not step, so reaching the oldest wanted slots would need at least `catch_up_limit_at_read` rows (computed at the pre-start read). The oldest wanted slots are then left to backfill or the next restart; nothing is fabricated, the post-check prints what is still missing and the `ClockLeadMonitor` warning says how many of the oldest wanted slots round one may have missed. The round's target comes from the same stepped clock, so after a step larger than the limit the round ends `GAVE_UP` (never `FATAL`) until the clock is right (the same before CR-7 in every later round).
+- **Fix (not done):** floor the clock in the closure with the monotonic time elapsed since the pre-start read (`now = max(wall, as_of_read + elapsed)`), or `max(attempt_limit(...), catch_up_limit_at_read)`; both need the read instant passed into `run_collection_loop`, an internal signature.

@@ -271,3 +271,24 @@ ignore_imports = [
     "quasar_market_data.api.indicator_engine -> talib",
     "quasar_market_data.api.indicator_engine -> numpy",
 ]
+
+[[tool.importlinter.contracts]]
+name = "the task supervisor stays generic"
+type = "forbidden"
+source_modules = ["quasar_market_data.collector.task_supervisor"]
+forbidden_modules = [
+    "quasar_market_data.collector.cli",
+    "quasar_market_data.collector.collection_loop",
+    "quasar_market_data.collector.rate_limiter",
+    "quasar_market_data.collector.shared_server_time",
+    "quasar_market_data.collector.extension_pause",
+    "quasar_market_data.collector.open_interest_task",
+    "quasar_market_data.collector.open_interest_budget",
+    "quasar_market_data.collector.funding_rate_task",
+    "quasar_market_data.collector.funding_rate_limiter",
+    "quasar_market_data.collector.kline_source",
+    "quasar_market_data.collector.binance_usdm",
+    "quasar_market_data.collector.binance_usdm_open_interest",
+    "quasar_market_data.collector.binance_usdm_funding_rate",
+    "ccxt",
+]

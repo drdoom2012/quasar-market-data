@@ -180,6 +180,7 @@ def test_readiness_does_not_depend_on_freshness(tmp_path: Path) -> None:
 
 
 def ingest(path: Path, as_of: int, **kwargs: Any) -> dict[str, Any]:
+    kwargs.setdefault("universe", ())  # these tests judge freshness: an empty universe has nothing missing (CR-6)
     response = client_for(path, as_of, **kwargs).get("/health/ingest")
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"

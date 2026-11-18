@@ -28,6 +28,7 @@ OI_NO_FUNDING_CONTRACT = "open interest does not use funding rate modules"
 PAUSE_LEAF_CONTRACT = "extension pause does not use funding rate modules"
 FUNDING_INDEPENDENCE_CONTRACT = "funding rate is independent of candle limiter, time and open interest"
 CANDLE_ISOLATION_CONTRACT = "candle collection does not use extension datasets"
+SUPERVISOR_CONTRACT = "the task supervisor stays generic"
 CONTRACT_NAMES = (
     DOMAIN_CONTRACT,
     INDEPENDENCE_CONTRACT,
@@ -42,6 +43,7 @@ CONTRACT_NAMES = (
     PAUSE_LEAF_CONTRACT,
     FUNDING_INDEPENDENCE_CONTRACT,
     CANDLE_ISOLATION_CONTRACT,
+    SUPERVISOR_CONTRACT,
 )
 
 
@@ -252,6 +254,12 @@ CASES = {
     ),
     "collection_loop_importing_the_funding_task_fails_candle_isolation": Case(
         "collector/collection_loop.py", f"import {PACKAGE}.collector.funding_rate_task\n", CANDLE_ISOLATION_CONTRACT
+    ),
+    "supervisor_importing_the_extension_pause_fails_the_supervisor_contract": Case(
+        "collector/task_supervisor.py", f"import {PACKAGE}.collector.extension_pause\n", SUPERVISOR_CONTRACT
+    ),
+    "supervisor_importing_the_candle_rate_limiter_fails_the_supervisor_contract": Case(
+        "collector/task_supervisor.py", f"import {PACKAGE}.collector.rate_limiter\n", SUPERVISOR_CONTRACT
     ),
     "funding_writer_importing_candle_write_activity_is_allowed": Case(
         "collector/async_funding_rate_writer.py", f"import {PACKAGE}.collector.candle_write_activity\n", None

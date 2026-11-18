@@ -159,11 +159,14 @@ def read_ready(db_path: Path, *, open_connection: ConnectionFactory = open_reade
 
 
 def read_ingest(
-    db_path: Path, *, as_of_ms: int, open_connection: ConnectionFactory = open_reader
+    db_path: Path, *, as_of_ms: int, candle_conflicts_after_ms: int, open_connection: ConnectionFactory = open_reader
 ) -> tuple[tuple[StoredSeries, ...], ReadabilityFacts]:
     """The candle series and the readability facts of ``/health/ingest`` in one read transaction."""
     return _with_reader(
-        db_path, open_connection, lambda conn: read_stored_series_with_readability(conn, as_of_ms), None
+        db_path,
+        open_connection,
+        lambda conn: read_stored_series_with_readability(conn, as_of_ms, candle_conflicts_after_ms),
+        None,
     )
 
 
@@ -184,6 +187,7 @@ def read_ingest_with_funding(
     *,
     oi_conflicts_after_ms: int | None,
     funding_conflicts_after_ms: int,
+    candle_conflicts_after_ms: int,
     as_of_ms: int,
     open_connection: ConnectionFactory = open_reader,
 ) -> tuple[IngestSnapshot, ReadabilityFacts]:
@@ -192,7 +196,7 @@ def read_ingest_with_funding(
         db_path,
         open_connection,
         lambda conn: read_ingest_extensions_with_readability(
-            conn, oi_conflicts_after_ms, funding_conflicts_after_ms, as_of_ms
+            conn, oi_conflicts_after_ms, funding_conflicts_after_ms, as_of_ms, candle_conflicts_after_ms
         ),
         None,
     )

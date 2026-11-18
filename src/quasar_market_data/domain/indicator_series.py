@@ -11,7 +11,9 @@ from typing import Final, Literal
 from quasar_market_data.domain.timed_coverage import SlotState
 from quasar_market_data.domain.timestamps import MIN_TIMESTAMP_MS
 
-type PointReason = Literal["conflicted", "unavailable", "missing", "not_yet_expected", "due", "stale", "warmup"]
+type PointReason = Literal[
+    "conflicted", "unavailable", "missing", "not_yet_expected", "due", "stale", "warmup", "undefined"
+]
 
 type Prices = tuple[float, float, float]  # (high, low, close) of one present slot
 
@@ -27,6 +29,10 @@ class SegmentPrices:
 
 # One sequence per output, each as long as the segment.
 type Compute = Callable[[SegmentPrices], Sequence[Sequence[float]]]
+
+# One flag per slot of the segment: true where the indicator is mathematically undefined (0/0), however its function
+# renders that slot. Whether a slot is undefined is the adapter's knowledge, as it is for the values.
+type Undefined = Callable[[SegmentPrices], Sequence[bool]]
 
 _REASONS: Final[Mapping[SlotState, PointReason]] = {
     SlotState.CONFLICTED: "conflicted",
@@ -92,6 +98,7 @@ def evaluate(
     prices: Mapping[int, Prices],
     compute: Compute,
     output_count: int,
+    undefined: Undefined | None = None,
 ) -> IndicatorSeries:
     """Evaluate one indicator over the points of ``[start, end)``.
 
@@ -99,8 +106,9 @@ def evaluate(
     order and ``prices`` exactly the ``(high, low, close)`` of its ``present`` slots. ``compute`` is called once per
     segment (a maximal run of ``present`` slots of the read range) with that segment's aligned highs, lows and
     closes in order. A present slot with
-    index ``k`` in its segment has values only if ``k >= warmup_slots``, otherwise reason ``warmup``; any other
-    slot has the reason named after its state. Raises ``TypeError`` or ``ValueError`` for inconsistent inputs or a
+    index ``k`` in its segment has values only if ``k >= warmup_slots``, otherwise reason ``warmup``; past the warm-up
+    it has the reason ``undefined`` instead when ``undefined`` (called once per segment, like ``compute``) flags it;
+    any other slot has the reason named after its state. Raises ``TypeError`` or ``ValueError`` for inconsistent inputs or a
     ``compute`` result with the wrong number of outputs or lengths.
     """
     for name, value in (
@@ -145,22 +153,30 @@ def evaluate(
 
     # valued[i] is (values, anchor) of states[i] when it is a present slot past the warm-up of its segment.
     valued: dict[int, tuple[tuple[float, ...], int]] = {}
+    undefined_slots: set[int] = set()
     for first, last in _segments(states):
         segment = [prices[open_time] for open_time, _ in states[first:last]]
-        outputs = compute(
-            SegmentPrices(
-                high=tuple(p[0] for p in segment),
-                low=tuple(p[1] for p in segment),
-                close=tuple(p[2] for p in segment),
-            )
+        segment_prices = SegmentPrices(
+            high=tuple(p[0] for p in segment),
+            low=tuple(p[1] for p in segment),
+            close=tuple(p[2] for p in segment),
         )
+        outputs = compute(segment_prices)
         if len(outputs) != output_count:
             raise ValueError(f"compute returned {len(outputs)} outputs, expected {output_count}")
         for output in outputs:
             if len(output) != len(segment):
                 raise ValueError(f"compute returned an output of length {len(output)}, expected {len(segment)}")
+        flags = undefined(segment_prices) if undefined is not None else ()
+        if undefined is not None and len(flags) != len(segment):
+            raise ValueError(f"undefined returned {len(flags)} flags, expected {len(segment)}")
+        if undefined is not None and any(type(flag) is not bool for flag in flags):
+            raise TypeError("undefined must return bool flags")
         for k in range(warmup_slots, last - first):
-            valued[first + k] = (tuple(output[k] for output in outputs), states[first][0])
+            if undefined is not None and flags[k]:
+                undefined_slots.add(first + k)
+            else:
+                valued[first + k] = (tuple(output[k] for output in outputs), states[first][0])
 
     points: list[IndicatorPoint] = []
     anchor: int | None = None
@@ -174,6 +190,8 @@ def evaluate(
             if anchor is None:
                 anchor = segment_anchor
             points.append(IndicatorPoint(open_time, point_values, None))
+        elif index in undefined_slots:
+            points.append(IndicatorPoint(open_time, None, "undefined"))
         else:
             points.append(IndicatorPoint(open_time, None, "warmup"))
     return IndicatorSeries(anchor_open_time_ms=anchor, points=tuple(points))

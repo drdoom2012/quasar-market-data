@@ -18,7 +18,7 @@ from quasar_market_data.api.health_reader import (
 )
 from quasar_market_data.config.settings import Instrument
 from quasar_market_data.storage.connection import open_reader, open_writer
-from tests.api.seed import SAMPLE_RULE, VENUE, insert_candle, make_database
+from tests.api.seed import SAMPLE_RULE, VENUE, insert_candle, insert_conflict, make_database
 
 TF = 300_000
 S = 1792643400000
@@ -105,10 +105,12 @@ def seed(path: Path, rows: dict[tuple[str, str], int]) -> Path:
 def test_s17_fields_equal_the_golden_answer_whatever_the_universe(
     tmp_path: Path, universe: tuple[Instrument, ...]
 ) -> None:
-    # INV-066
+    # INV-066 (CR-6): every S17 field but `status` is independent of the universe; `status` changes only through missing
     body = ingest(golden_database(tmp_path / "m.db"), AS_OF, universe)
 
-    assert s17_fields(body) == GOLDEN
+    expected = {**GOLDEN, "status": "degraded"} if body["universe"]["missing_count"] else GOLDEN
+    assert s17_fields(body) == expected
+    assert (body["universe"]["missing_count"] > 0) == (universe == GOLDEN_SUBSET + MISSING_60)
     assert_equalities(body)
 
 
@@ -129,15 +131,15 @@ def test_both_equalities_hold_on_every_fixture(tmp_path: Path) -> None:
         assert_equalities(ingest(path, AS_OF, universe))
 
 
-def test_a_configured_instrument_with_no_row_is_missing_and_status_is_unchanged(tmp_path: Path) -> None:
+def test_a_configured_instrument_with_no_row_is_missing_and_degrades_the_status(tmp_path: Path) -> None:
     path = seed(tmp_path / "m.db", {("A", "5m"): 999})
     reference = ingest(path, AS_OF, (inst("A"),))
 
     body = ingest(path, AS_OF, (inst("A"), inst("LTC")))
 
     assert reference["status"] == "current"
-    assert body["status"] == "current"
-    assert s17_fields(body) == s17_fields(reference)
+    assert body["status"] == "degraded"  # CR-6: absent data is not healthy data
+    assert {**s17_fields(body), "status": "current"} == s17_fields(reference)  # every other S17 field is unchanged
     assert body["universe"] == {
         "configured_count": 2,
         "configured_stored": 1,
@@ -195,13 +197,23 @@ def test_configured_flag_on_behind_entries(tmp_path: Path) -> None:
 def test_the_universe_block_follows_truncated_with_the_keys_of_the_contract(tmp_path: Path) -> None:
     body = ingest(seed(tmp_path / "m.db", {("A", "5m"): 999}), AS_OF, (inst("A"),))
 
-    assert list(body)[-5:] == [
+    assert list(body) == [
+        "as_of_ms",
+        "rule",
+        "scope",
+        "status",
+        "series_count",
+        "current",
+        "due",
+        "stale",
+        "conflicted_series",
+        "behind",
         "truncated",
         "universe",
         "open_interest",
         "funding_rate",
         "readability",
-    ]  # readability last (6.2.4)
+    ]  # readability last (6.2.4); `conflicted_series` sits between the counts and `behind` (CR-6)
     assert list(body["universe"]) == [
         "configured_count",
         "configured_stored",
@@ -349,8 +361,10 @@ def test_a_commit_after_the_read_finished_is_not_in_the_answer(tmp_path: Path, m
     path = commit_fixture(tmp_path / "m.db")
     reference = ingest(path, AS_OF, COMMIT_UNIVERSE)
 
-    def read_then_commit(conn: sqlite3.Connection, as_of_ms: int) -> tuple[tuple[StoredSeries, ...], ReadabilityFacts]:
-        result = read_stored_series_with_readability(conn, as_of_ms)
+    def read_then_commit(
+        conn: sqlite3.Connection, as_of_ms: int, candle_conflicts_after_ms: int
+    ) -> tuple[tuple[StoredSeries, ...], ReadabilityFacts]:
+        result = read_stored_series_with_readability(conn, as_of_ms, candle_conflicts_after_ms)
         commit_new_data(path)
         return result
 
@@ -361,3 +375,92 @@ def test_a_commit_after_the_read_finished_is_not_in_the_answer(tmp_path: Path, m
     assert body == reference
     assert body["universe"]["missing"] == [{"venue": VENUE, "symbol": "M", "timeframe": "5m"}]
     assert_equalities(body)
+
+
+# --- CR-6: a candle conflict or a configured series without a row degrades the status ------------------------------
+
+
+def conflict_database(path: Path, rows: dict[tuple[str, str], int], conflicts: dict[tuple[str, str], int]) -> Path:
+    """Candle series ``{(symbol, timeframe): newest slot}`` and conflict records ``{(symbol, timeframe): open time}``."""
+    seed(path, rows)
+    conn = open_writer(path)
+    try:
+        for (symbol, timeframe), open_time in conflicts.items():
+            insert_conflict(conn, open_time, 0, symbol=symbol, timeframe=timeframe)
+    finally:
+        conn.close()
+    return path
+
+
+CUT_OFF = AS_OF - 86_400_000  # a conflict counts when its slot is newer than this (contract 6.5.8's window)
+
+
+def test_a_fresh_candle_conflict_degrades_the_status_and_is_counted(tmp_path: Path) -> None:
+    path = conflict_database(tmp_path / "m.db", {("A", "5m"): 999, ("B", "5m"): 999}, {("A", "5m"): slot(990)})
+
+    body = ingest(path, AS_OF, (inst("A"), inst("B")))
+
+    assert body["status"] == "degraded" and body["conflicted_series"] == 1
+    assert (body["series_count"], body["current"], body["due"], body["stale"]) == (2, 2, 0, 0)  # counts stay complete
+
+
+def test_a_conflict_older_than_the_window_does_not_degrade_and_one_millisecond_inside_it_does(tmp_path: Path) -> None:
+    old = conflict_database(tmp_path / "old.db", {("A", "5m"): 999}, {("A", "5m"): CUT_OFF})
+    edge = conflict_database(tmp_path / "edge.db", {("A", "5m"): 999}, {("A", "5m"): CUT_OFF + 1})
+
+    assert ingest(old, AS_OF, (inst("A"),))["status"] == "current"  # exactly at the cut-off: not newer
+    degraded = ingest(edge, AS_OF, (inst("A"),))
+    assert degraded["status"] == "degraded" and degraded["conflicted_series"] == 1
+
+
+def test_degraded_keeps_the_freshness_information_complete(tmp_path: Path) -> None:
+    path = conflict_database(
+        tmp_path / "m.db", {("A", "5m"): 999, ("B", "5m"): 10, ("C", "5m"): 998}, {("B", "5m"): slot(990)}
+    )  # the conflict sits on the stale series B
+
+    body = ingest(path, AS_OF, (inst("A"), inst("B"), inst("C")))
+
+    assert body["status"] == "degraded"
+    assert body["stale"] >= 1 and body["behind"][0]["symbol"] == "B"  # `behind` hides in `status` only
+    assert body["conflicted_series"] == 1
+
+
+def test_a_conflict_on_a_retired_series_counts(tmp_path: Path) -> None:
+    path = conflict_database(tmp_path / "m.db", {("A", "5m"): 999, ("OLD", "5m"): 999}, {("OLD", "5m"): slot(990)})
+
+    body = ingest(path, AS_OF, (inst("A"),))
+
+    assert body["status"] == "degraded" and body["conflicted_series"] == 1
+    assert body["universe"]["unconfigured_stored"] == 1
+
+
+def test_an_empty_universe_never_degrades_but_a_conflict_still_does(tmp_path: Path) -> None:
+    clean = seed(tmp_path / "clean.db", {("A", "5m"): 999})
+    conflicted = conflict_database(tmp_path / "c.db", {("A", "5m"): 999}, {("A", "5m"): slot(990)})
+
+    assert ingest(clean, AS_OF, ())["status"] == "current"
+    assert ingest(conflicted, AS_OF, ())["status"] == "degraded"
+
+
+def test_only_unconfigured_series_stored_with_every_configured_one_missing_is_degraded_not_no_series(
+    tmp_path: Path,
+) -> None:
+    path = seed(tmp_path / "m.db", {("OLD", "5m"): 999})
+
+    body = ingest(path, AS_OF, (inst("A"), inst("B")))
+
+    assert body["status"] == "degraded" and body["universe"]["missing_count"] == 2
+
+
+def test_no_series_still_wins_on_an_empty_database_even_with_a_configured_universe(tmp_path: Path) -> None:
+    body = ingest(make_database(tmp_path / "m.db"), AS_OF, (inst("A"), inst("B")))
+
+    assert body["status"] == "no_series" and body["conflicted_series"] == 0
+
+
+def test_neither_dataset_enabled_leaves_both_objects_null_whatever_the_candle_conflict(tmp_path: Path) -> None:
+    path = conflict_database(tmp_path / "m.db", {("A", "5m"): 999}, {("A", "5m"): slot(990)})
+    body = ingest(path, AS_OF, (inst("A"),))
+
+    assert body["status"] == "degraded"
+    assert body["open_interest"] is None and body["funding_rate"] is None

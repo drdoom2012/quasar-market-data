@@ -7,6 +7,7 @@ import pytest
 
 from quasar_market_data.collector.candle_writer import (
     CandleConflict,
+    CandleWriteBusy,
     CandleWriteError,
     CandleWriteOutcomeUnknown,
     CandleWriter,
@@ -547,8 +548,9 @@ def test_busy_database_raises_and_writes_nothing(db: Path, writer_conn: sqlite3.
     try:
         writer = CandleWriter(busy, wall_ms=lambda: AT)
         blocker.execute("BEGIN IMMEDIATE")
-        with pytest.raises(CandleWriteError) as caught:
+        with pytest.raises(CandleWriteBusy) as caught:  # certain: nothing was written, retry later (CR-2)
             writer.write([valid(0), valid(1)])
+        assert type(caught.value) is CandleWriteBusy
         assert isinstance(caught.value.__cause__, sqlite3.OperationalError)
         assert not busy.in_transaction
         assert stored_rows(writer_conn) == []
@@ -558,6 +560,94 @@ def test_busy_database_raises_and_writes_nothing(db: Path, writer_conn: sqlite3.
     finally:
         blocker.close()
         busy.close()
+
+
+def busy_error(code: int) -> sqlite3.OperationalError:
+    error = sqlite3.OperationalError("database is locked")
+    error.sqlite_errorcode = code
+    return error
+
+
+@pytest.mark.parametrize("code", [5, 261, 517, 773], ids=["busy", "busy_recovery", "busy_snapshot", "busy_timeout"])
+def test_extended_busy_codes_are_busy(db: Path, code: int) -> None:
+    conn = open_faulty_writer(db, AT - 10)
+    try:
+        writer = CandleWriter(conn, wall_ms=lambda: AT)
+        conn.faults.append(Fault("BEGIN IMMEDIATE", busy_error(code)))
+        with pytest.raises(CandleWriteBusy):
+            writer.write([valid(0)])
+        assert stored_rows(conn) == []
+        assert writer.write([valid(0)]) == WriteReport(1, 0, ())
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("code", [1555, 6], ids=["constraint_primarykey", "locked_not_busy"])
+def test_a_non_busy_code_is_not_busy(db: Path, code: int) -> None:
+    conn = open_faulty_writer(db, AT - 10)
+    try:
+        writer = CandleWriter(conn, wall_ms=lambda: AT)
+        conn.faults.append(Fault("BEGIN IMMEDIATE", busy_error(code)))
+        with pytest.raises(CandleWriteError) as caught:
+            writer.write([valid(0)])
+        assert type(caught.value) is CandleWriteError  # fatal as before: only SQLITE_BUSY is retried
+    finally:
+        conn.close()
+
+
+def test_a_busy_error_without_a_code_is_not_busy(db: Path) -> None:
+    conn = open_faulty_writer(db, AT - 10)
+    try:
+        writer = CandleWriter(conn, wall_ms=lambda: AT)
+        conn.faults.append(Fault("BEGIN IMMEDIATE", sqlite3.OperationalError("database is locked")))
+        with pytest.raises(CandleWriteError) as caught:
+            writer.write([valid(0)])
+        assert type(caught.value) is CandleWriteError  # no text matching: the code decides
+    finally:
+        conn.close()
+
+
+def test_busy_at_commit_is_rolled_back_certain_and_retried(db: Path) -> None:
+    conn = open_faulty_writer(db, AT - 10)
+    try:
+        writer = CandleWriter(conn, wall_ms=lambda: AT)
+        conn.faults.append(Fault("COMMIT", busy_error(5)))
+        batch = [valid(0), valid(1)]
+        with pytest.raises(CandleWriteBusy) as caught:
+            writer.write(batch)
+        assert "nothing was written" in str(caught.value)
+        assert stored_rows(conn) == []
+        assert not conn.in_transaction
+        assert writer.write(batch) == WriteReport(2, 0, ())
+    finally:
+        conn.close()
+
+
+def test_busy_inside_the_transaction_with_an_unconfirmed_rollback_is_not_busy(db: Path) -> None:
+    conn = open_faulty_writer(db, AT - 10)
+    try:
+        writer = CandleWriter(conn, wall_ms=lambda: AT)
+        conn.faults.append(Fault("INSERT INTO candles", busy_error(5)))
+        conn.faults.append(Fault("ROLLBACK", sqlite3.OperationalError("rollback failed")))
+        with pytest.raises(CandleWriteError) as caught:
+            writer.write([valid(0)])
+        assert type(caught.value) is CandleWriteError  # the writer is unusable: fatal, not a retry
+        with pytest.raises(CandleWriteError, match="unusable"):
+            writer.write([valid(1)])
+    finally:
+        conn.close()
+
+
+def test_busy_at_commit_with_an_unconfirmed_rollback_is_an_unknown_outcome(db: Path) -> None:
+    conn = open_faulty_writer(db, AT - 10)
+    try:
+        writer = CandleWriter(conn, wall_ms=lambda: AT)
+        conn.faults.append(Fault("COMMIT", busy_error(5)))
+        conn.faults.append(Fault("ROLLBACK", sqlite3.OperationalError("rollback failed")))
+        with pytest.raises(CandleWriteOutcomeUnknown):
+            writer.write([valid(0)])
+    finally:
+        conn.close()
 
 
 def test_writer_is_usable_after_a_failed_batch(writer: CandleWriter, writer_conn: sqlite3.Connection) -> None:

@@ -143,6 +143,33 @@ def test_a_clock_step_is_shown_in_the_round_line_and_prints_no_suspension(
     assert "clock_step_ms=3600000" in captured.out and "suspended" not in captured.out + captured.err
 
 
+def _slice_with(invalid: int, detail: tuple[str, ...]) -> SliceReport:
+    return SliceReport(
+        "A", 1, 1, 0, 0, 5, 0, 0, invalid, 0, 5, 5, 0, Attribution.OK, SliceStatus.PROGRESS, invalid_detail=detail
+    )
+
+
+def test_invalid_candles_of_a_slice_are_warned_on_stderr_with_one_overflow_line(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    lines = tuple(f"invalid candle symbol=A timeframe=5m open_time_ms={n} HIGH_BELOW_LOW(high): x" for n in range(5))
+    cli._print_slice(_slice_with(10, lines))  # ten were counted, five are kept
+    captured = capsys.readouterr()
+    assert (
+        captured.out.startswith("backfill symbol=A ")
+        and "invalid=10" in captured.out
+        and "invalid candle" not in captured.out
+    )
+    assert captured.err.splitlines() == ["warning: " + line for line in lines] + [
+        "warning: backfill symbol=A invalid candles: ... and 5 more"
+    ]
+
+
+def test_a_slice_without_invalid_candles_prints_nothing_on_stderr(capsys: pytest.CaptureFixture[str]) -> None:
+    cli._print_slice(_slice_with(0, ()))
+    assert capsys.readouterr().err == ""
+
+
 def test_a_failure_reason_goes_to_stderr_and_the_stdout_line_keeps_its_format(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

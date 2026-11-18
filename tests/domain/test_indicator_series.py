@@ -1,5 +1,5 @@
 import itertools
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import pytest
 
@@ -426,3 +426,97 @@ def test_prices_must_hold_exactly_the_present_slots(extra: bool) -> None:
             compute=Recorder(),
             output_count=1,
         )
+
+
+def _flagging(marked: Sequence[int], calls: list[int]) -> Callable[[SegmentPrices], Sequence[bool]]:
+    """A flag function marking the slots with these open times; the highs of ``_timed_prices`` carry the open time."""
+    times = set(marked)
+
+    def undefined(segment: SegmentPrices) -> Sequence[bool]:
+        calls.append(len(segment.close))
+        return [int(high) * TF in times for high in segment.high]
+
+    return undefined
+
+
+def _timed_prices(states: Sequence[tuple[int, SlotState]]) -> dict[int, Prices]:
+    return {t: (float(t // TF), 1.0, 1.0) for t, state in states if state is SlotState.PRESENT}
+
+
+def _evaluate_with_flags(
+    undefined: Callable[[SegmentPrices], Sequence[bool]] | None,
+    *,
+    non_present: dict[int, SlotState] | None = None,
+    start: int = S,
+    end: int = END,
+) -> IndicatorSeries:
+    states, _ = build(start, end, non_present)
+    return evaluate(
+        start=start,
+        end=end,
+        timeframe_ms=TF,
+        warmup_slots=W,
+        states=states,
+        prices=_timed_prices(states),
+        compute=Recorder(),
+        output_count=1,
+        undefined=undefined,
+    )
+
+
+def test_a_flagged_slot_past_the_warmup_is_undefined_and_has_no_value() -> None:
+    series = _evaluate_with_flags(_flagging([slot(10), slot(11)], []))
+    assert point(series, slot(10)) == IndicatorPoint(slot(10), None, "undefined")
+    assert point(series, slot(11)) == IndicatorPoint(slot(11), None, "undefined")
+    assert point(series, slot(12)).reason is None
+    assert point(series, slot(9)).reason is None
+
+
+def test_a_flagged_slot_inside_the_warmup_stays_warmup() -> None:
+    # slot(31) starts a new segment after the gap; slot(40) is its tenth slot, inside its warm-up
+    series = _evaluate_with_flags(_flagging([slot(40)], []), non_present={slot(30): SlotState.MISSING})
+    assert point(series, slot(40)).reason == "warmup"
+
+
+def test_the_anchor_is_the_first_slot_of_the_segment_with_the_first_value() -> None:
+    # segment A is [slot(-W), slot(30)): every slot past the warm-up is flagged; slot(30) is missing; segment B follows
+    flagged = [slot(n) for n in range(30)]
+    series = _evaluate_with_flags(_flagging(flagged, []), non_present={slot(30): SlotState.MISSING})
+    assert point(series, slot(5)).reason == "undefined"
+    assert point(series, slot(30)).reason == "missing"
+    assert point(series, slot(31)).reason == "warmup"  # a new segment starts after the gap
+    assert point(series, slot(31 + W)).reason is None
+    assert series.anchor_open_time_ms == slot(31)
+
+
+def test_a_window_without_any_value_has_no_anchor() -> None:
+    series = _evaluate_with_flags(_flagging([slot(n) for n in range(400)], []))
+    assert series.anchor_open_time_ms is None
+    assert {p.reason for p in series.points} == {"undefined"}
+
+
+def test_the_flag_function_is_called_once_per_segment() -> None:
+    calls: list[int] = []
+    _evaluate_with_flags(_flagging([], calls), non_present={slot(30): SlotState.MISSING})
+    assert calls == [W + 30, 400 - 31]
+
+
+def test_a_flag_sequence_of_the_wrong_length_is_refused() -> None:
+    def short(segment: SegmentPrices) -> Sequence[bool]:
+        return [False] * (len(segment.close) - 1)
+
+    with pytest.raises(ValueError, match="undefined"):
+        _evaluate_with_flags(short)
+
+
+def test_flags_that_are_not_bools_are_refused() -> None:
+    def floats(segment: SegmentPrices) -> Sequence[bool]:
+        return [0.0] * len(segment.close)  # type: ignore[list-item]
+
+    with pytest.raises(TypeError, match="bool"):
+        _evaluate_with_flags(floats)
+
+
+def test_without_a_flag_function_nothing_is_undefined() -> None:
+    series = _evaluate_with_flags(None)
+    assert "undefined" not in {p.reason for p in series.points}

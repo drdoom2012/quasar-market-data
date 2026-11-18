@@ -229,6 +229,7 @@ def create_app(
                 db_path,
                 oi_conflicts_after_ms=None if open_interest is None else as_of_ms - CONFLICT_WINDOW_MS,
                 funding_conflicts_after_ms=as_of_ms - CONFLICT_WINDOW_MS,
+                candle_conflicts_after_ms=as_of_ms - CONFLICT_WINDOW_MS,
                 as_of_ms=as_of_ms,
                 open_connection=open_connection,
             )
@@ -249,7 +250,11 @@ def create_app(
             )
         if open_interest is None:
             stored, readability = await run_in_threadpool(
-                read_ingest, db_path, as_of_ms=as_of_ms, open_connection=open_connection
+                read_ingest,
+                db_path,
+                as_of_ms=as_of_ms,
+                candle_conflicts_after_ms=as_of_ms - CONFLICT_WINDOW_MS,
+                open_connection=open_connection,
             )
             return _json(
                 200, _ingest_body(stored, as_of_ms, rule, universe, open_interest_symbols, readability=readability)
@@ -614,8 +619,11 @@ def _ingest_body(
             item[0].timeframe,
         )
     )
+    conflicted_series = sum(1 for series in stored if series.conflicted)
     if not stored:
         status = "no_series"
+    elif conflicted_series or missing:
+        status = "degraded"  # a candle conflict, or a configured series without a row (contract 6.2.3, CR-6)
     elif counts[Freshness.STALE]:
         status = "behind"
     elif counts[Freshness.DUE]:
@@ -631,6 +639,7 @@ def _ingest_body(
         "current": counts[Freshness.CURRENT],
         "due": counts[Freshness.DUE],
         "stale": counts[Freshness.STALE],
+        "conflicted_series": conflicted_series,
         "behind": [
             {
                 "venue": series.venue,

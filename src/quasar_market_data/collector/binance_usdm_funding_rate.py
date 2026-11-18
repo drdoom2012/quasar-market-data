@@ -82,6 +82,26 @@ def _retry_after_ms(headers: object) -> int:
     return 0
 
 
+def _answer_stop(client: Any, pause: ExtensionPause, error: BaseException) -> SourceError | None:
+    """The pause or ban a 429/418 answer means (recorded in the pause), else ``None``.
+
+    The other extension dataset's adapter keeps an identical copy (the two must not import each other, import
+    contract): keep them in step.
+    """
+    if not isinstance(error, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)):
+        return None
+    exchange_id = str(getattr(client, "id", ""))
+    text = str(error)
+    if text.startswith(f"{exchange_id} 418 "):
+        pause.record_banned()
+        return ExtensionStopped()
+    retry_after = _retry_after_ms(getattr(client, "last_response_headers", None))
+    if not text.startswith(f"{exchange_id} 429 "):
+        retry_after = 0
+    pause.record_rate_limited(retry_after)
+    return pause.paused()
+
+
 class BinanceUsdmFundingRateSource:
     def __init__(
         self, client: Any, inner: BinanceUsdmSource, limiter: FundingRateLimiter, pause: ExtensionPause
@@ -100,23 +120,18 @@ class BinanceUsdmFundingRateSource:
         exchange: Any | None = None,
     ) -> "BinanceUsdmFundingRateSource":
         client = ccxt_async.binanceusdm() if exchange is None else exchange  # a new instance: never shared
-        inner = await BinanceUsdmSource.open(client, clock)  # checks fapiPublic, loads markets, closes on failure
+        try:
+            inner = await BinanceUsdmSource.open(client, clock)  # checks fapiPublic, loads markets, closes on failure
+        except SourceError as error:  # a 429 or 418 while loading the markets must reach the pause (CR-4)
+            stop = None if error.__cause__ is None else _answer_stop(client, pause, error.__cause__)
+            if stop is not None:
+                raise stop from error
+            raise
         return cls(client, inner, limiter, pause)
 
     def _stop_for(self, error: BaseException) -> SourceError | None:
         """The pause or stop a 429/418 answer means (recorded in the pause), else ``None``."""
-        if not isinstance(error, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)):
-            return None
-        exchange_id = str(getattr(self._client, "id", ""))
-        text = str(error)
-        if text.startswith(f"{exchange_id} 418 "):
-            self._pause.record_banned()
-            return ExtensionStopped()
-        retry_after = _retry_after_ms(getattr(self._client, "last_response_headers", None))
-        if not text.startswith(f"{exchange_id} 429 "):
-            retry_after = 0
-        self._pause.record_rate_limited(retry_after)
-        return self._pause.paused()
+        return _answer_stop(self._client, self._pause, error)
 
     async def _request[T](self, what: str, request_class: RequestClass, call: Callable[[], Awaitable[T]]) -> T:
         self._pause.check()

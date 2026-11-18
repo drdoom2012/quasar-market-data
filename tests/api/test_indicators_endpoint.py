@@ -528,34 +528,87 @@ def test_inputs_starting_after_a_read_range_are_refused() -> None:
         indicator_results.indicator_results(inputs, [spec], as_of_ms=expected(9), rule=SAMPLE_RULE)
 
 
-def test_flat_range_after_movement_reads_zero_only_when_the_whole_range_is_flat(tmp_path: Path) -> None:
-    """Characterization of the observed TA-Lib behaviour, follow-up F-20; update together with the user's decision.
-
-    Closes move up to slot -1 and are constant from slot 0. RSI(2) at slot 50 is "0" only when the range from the
-    anchor to that slot is flat (average gain and loss both exactly zero); otherwise it keeps the last ratio.
-    """
-    conn = open_writer(tmp_path / "m.db")
+def _seed_closes(path: Path, closes: dict[int, str], *, flat_bars: bool = False) -> Path:
+    """Candles at the given slot numbers with these closes; ``flat_bars`` makes high and low equal the close."""
+    conn = open_writer(path)
     try:
         migrate(conn, applied_at_ms=MIGRATED_AT)
         conn.execute("BEGIN")
-        for n in range(-300, 60):
-            insert_candle(conn, slot(n), close=close_at(min(n, -1)))
+        for n, close in closes.items():
+            insert_candle(
+                conn, slot(n), close=close, high=close if flat_bars else None, low=close if flat_bars else None
+            )
         conn.execute("COMMIT")
     finally:
         conn.close()
-    client = client_for(tmp_path / "m.db", now_ms=lambda: expected(59))
+    return path
 
-    def rsi_at_50(start: int) -> str:
+
+def test_flat_range_after_movement_is_undefined_only_when_the_whole_range_is_flat(tmp_path: Path) -> None:
+    """Follow-up F-20, decided by the user on 2026-11-17: a 0/0 point has no value and the reason ``undefined``.
+
+    Closes move up to slot -1 and are constant from slot 0. RSI(2) at slot 50 has no value when the range from the
+    anchor to that slot is flat (average gain and loss both exactly zero); otherwise it keeps the last ratio, a value.
+    """
+    db = _seed_closes(tmp_path / "m.db", {n: close_at(min(n, -1)) for n in range(-300, 60)})
+    client = client_for(db, now_ms=lambda: expected(59))
+
+    def point_at_50(start: int) -> dict[str, Any]:
         (indicator,) = get_ok(client, url(slot(start), slot(51), "rsi:period=2"))["indicators"]
-        point = indicator["points"][-1]
+        point: dict[str, Any] = indicator["points"][-1]
         assert point["open_time_ms"] == slot(50)
-        value: str = point["values"]["rsi"]
-        return value
+        assert indicator["latest"] == point
+        return point
 
-    values = [rsi_at_50(start) for start in (0, 10, 21, 40)]
+    points = [point_at_50(start) for start in (0, 10, 21, 40)]
 
-    assert values == ["63.953414949372856", "63.955521365130394", "0", "0"]
-    assert abs(float(values[0]) - float(values[1])) < 0.01
+    assert [p["values"] for p in points[:2]] == [{"rsi": "63.953414949372856"}, {"rsi": "63.955521365130394"}]
+    assert [p["reason"] for p in points[:2]] == [None, None]
+    assert abs(float(points[0]["values"]["rsi"]) - float(points[1]["values"]["rsi"])) < 0.01
+    assert [p["values"] for p in points[2:]] == [None, None]
+    assert [p["reason"] for p in points[2:]] == ["undefined", "undefined"]
+
+
+def test_an_undefined_run_has_no_anchor_and_a_later_segment_sets_it(tmp_path: Path) -> None:
+    """Slots -100..29 are constant (undefined past the warm-up), slot 30 is missing, slots 31..120 move."""
+    closes = {n: "100" for n in range(-100, 30)} | {n: close_at(n) for n in range(31, 121)}
+    client = client_for(_seed_closes(tmp_path / "a.db", closes), now_ms=lambda: expected(120))
+
+    (mixed,) = get_ok(client, url(slot(0), slot(121), "rsi:period=2"))["indicators"]
+    reasons = {p["open_time_ms"]: p["reason"] for p in mixed["points"]}
+    assert reasons[slot(5)] == reasons[slot(29)] == "undefined"
+    assert reasons[slot(30)] == "missing"
+    assert reasons[slot(31)] == reasons[slot(50)] == "warmup"
+    assert reasons[slot(51)] is None
+    assert mixed["anchor_open_time_ms"] == slot(31)
+
+    (flat,) = get_ok(client, url(slot(0), slot(30), "rsi:period=2"))["indicators"]
+    assert {p["reason"] for p in flat["points"]} == {"undefined"}
+    assert flat["anchor_open_time_ms"] is None
+    assert flat["latest"]["values"] is None
+    assert flat["latest"]["reason"] == "undefined"
+
+
+def test_all_flat_bars_make_every_output_of_adx_undefined_together(tmp_path: Path) -> None:
+    closes = {n: "100" for n in range(-300, 100)}
+    client = client_for(_seed_closes(tmp_path / "f.db", closes, flat_bars=True), now_ms=lambda: expected(99))
+
+    (adx,) = get_ok(client, url(slot(0), slot(100), "adx:period=14"))["indicators"]
+
+    assert all(p["values"] is None and p["reason"] == "undefined" for p in adx["points"])
+    assert adx["anchor_open_time_ms"] is None
+
+
+def test_undefined_depends_on_stored_rows_only_not_on_the_clock(tmp_path: Path) -> None:
+    """Slots 0..39 are stored and constant; slots 40..59 follow the newest candle, so the clock decides their reason."""
+    db = _seed_closes(tmp_path / "c.db", {n: "100" for n in range(-100, 40)})
+    target = url(slot(0), slot(60), "rsi:period=2")
+    early = get_ok(client_for(db, now_ms=lambda: expected(39)), target)["indicators"][0]["points"]
+    late = get_ok(client_for(db, now_ms=lambda: expected(39) + 30 * TF), target)["indicators"][0]["points"]
+
+    assert early[:40] == late[:40]
+    assert {p["reason"] for p in early[:40]} == {"undefined"}
+    assert [p["reason"] for p in early[40:]] != [p["reason"] for p in late[40:]]  # the clock does decide those
 
 
 def test_rsi_ignores_high_and_low(tmp_path: Path) -> None:

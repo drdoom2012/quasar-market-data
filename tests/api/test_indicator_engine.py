@@ -112,6 +112,9 @@ def test_r5_constant_closes() -> None:
     values = rsi_engine([42.5] * 300, 14)
     assert all(v == CONSTANT_VALUE for v in values[140:])
     assert float_text(values[140]) == "0"
+    # Characterization that undefined_function relies on: the negated closes read 0.0 too (0/0 is symmetric), whereas
+    # a true RSI of 0 reads 100 there. Passes before and after the F-20 fix; an upgrade that changes it fails here.
+    assert all(v == CONSTANT_VALUE for v in rsi_engine([-42.5] * 300, 14)[140:])
 
 
 def test_short_input_gives_no_finite_value_before_period() -> None:

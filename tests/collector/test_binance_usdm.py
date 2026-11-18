@@ -12,7 +12,7 @@ import pytest
 from quasar_market_data.collector.binance_klines import parse_klines
 from quasar_market_data.collector.binance_usdm import SUPPORTED_TIMEFRAMES, BinanceUsdmSource
 from quasar_market_data.collector.clock import Clock
-from quasar_market_data.collector.kline_source import SourceError
+from quasar_market_data.collector.kline_source import SourceError, SourceRateLimited
 from quasar_market_data.domain.timeframe import Timeframe
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "binance"
@@ -46,6 +46,8 @@ class FakeExchange:
         self.klines_response: object = load("btcusdt_5m_closed_raw.json")
         self.time_response: object = {"serverTime": 1792677035725}
         self.error: BaseException | None = None
+        self.id = "binanceusdm"
+        self.last_response_headers: object = None
         self.load_error: BaseException | None = None
         self.calls: list[tuple[str, Any]] = []
         self.closed = False
@@ -261,6 +263,72 @@ def test_ccxt_errors_become_source_errors(error: ccxt.BaseError) -> None:
     with pytest.raises(SourceError) as server_time:
         run(source.fetch_server_time())
     assert server_time.value.__cause__ is error
+
+
+def _rate_limited(error: ccxt.BaseError, headers: object = None, *, request: str = "klines") -> SourceRateLimited:
+    exchange = FakeExchange()
+    source = open_source(exchange)
+    exchange.error = error
+    exchange.last_response_headers = headers
+    with pytest.raises(SourceRateLimited) as caught:
+        if request == "klines":
+            run(source.fetch_klines(SYMBOL, FIVE_MINUTES, 10))
+        else:
+            run(source.fetch_server_time())
+    assert caught.value.__cause__ is error  # the extension adapters read the CCXT error through __cause__
+    return caught.value
+
+
+@pytest.mark.parametrize("request_kind", ["klines", "time"])
+def test_a_429_is_rate_limited_with_its_retry_after(request_kind: str) -> None:
+    answer = _rate_limited(
+        ccxt.DDoSProtection('binanceusdm 429 Too Many Requests {"code":-1003}'),
+        {"Retry-After": "7"},
+        request=request_kind,
+    )
+    assert (answer.retry_after_ms, answer.banned) == (7000, False)
+
+
+def test_a_418_is_a_ban_and_reads_its_retry_after() -> None:
+    answer = _rate_limited(ccxt.DDoSProtection("binanceusdm 418 I'm a teapot {}"), {"Retry-After": "120"})
+    assert (answer.retry_after_ms, answer.banned) == (120_000, True)
+
+
+def test_a_418_without_a_retry_after_is_a_ban_with_none() -> None:
+    answer = _rate_limited(ccxt.DDoSProtection("binanceusdm 418 I'm a teapot {}"), {})
+    assert (answer.retry_after_ms, answer.banned) == (0, True)
+
+
+def test_the_retry_after_name_is_case_insensitive_and_a_bad_value_is_none() -> None:
+    lower = _rate_limited(ccxt.DDoSProtection("binanceusdm 429 x"), {"retry-after": "3"})
+    assert lower.retry_after_ms == 3000
+    for bad in ("soon", "-1", "1.5", "", "٣"):
+        assert _rate_limited(ccxt.DDoSProtection("binanceusdm 429 x"), {"Retry-After": bad}).retry_after_ms == 0
+
+
+def test_an_absurdly_long_retry_after_is_not_a_crash() -> None:
+    # int() refuses more than 4300 digits: that ValueError must not escape the adapter as a fatal error
+    answer = _rate_limited(ccxt.DDoSProtection("binanceusdm 429 x"), {"Retry-After": "9" * 5000})
+    assert answer.retry_after_ms == 0
+    ok = _rate_limited(ccxt.DDoSProtection("binanceusdm 429 x"), {"Retry-After": "86400"})
+    assert ok.retry_after_ms == 86_400_000
+
+
+def test_a_retry_after_on_another_rate_limit_answer_is_ignored() -> None:
+    answer = _rate_limited(ccxt.RateLimitExceeded('binanceusdm {"code":-1003}'), {"Retry-After": "99"})
+    assert (answer.retry_after_ms, answer.banned) == (0, False)
+    other = _rate_limited(ccxt.DDoSProtection("binanceusdm 503 x"), {"Retry-After": "99"})
+    assert (other.retry_after_ms, other.banned) == (0, False)
+
+
+def test_other_ccxt_errors_stay_plain_source_errors() -> None:
+    exchange = FakeExchange()
+    source = open_source(exchange)
+    for error in (ccxt.ExchangeNotAvailable("binanceusdm 403 waf"), ccxt.RequestTimeout("slow")):
+        exchange.error = error
+        with pytest.raises(SourceError) as caught:
+            run(source.fetch_klines(SYMBOL, FIVE_MINUTES, 10))
+        assert not isinstance(caught.value, SourceRateLimited)
 
 
 def test_cancellation_passes_through_unchanged() -> None:

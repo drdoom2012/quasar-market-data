@@ -12,16 +12,21 @@ from typing import Any
 
 from quasar_market_data.collector.binance_klines import KlineParseError
 from quasar_market_data.collector.candle_write_activity import CandleWriteActivity
-from quasar_market_data.collector.candle_writer import CandleWriteNotStored, CandleWriteOutcomeUnknown, WriteReport
+from quasar_market_data.collector.candle_writer import (
+    CandleWriteBusy,
+    CandleWriteNotStored,
+    CandleWriteOutcomeUnknown,
+    WriteReport,
+)
 from quasar_market_data.collector.clock import Clock, Sleep
 from quasar_market_data.collector.fetch_once import MAX_LIMIT, CandleSink, FetchOnceConfig, fetch_once
-from quasar_market_data.collector.kline_source import KlineSource, SourceError
+from quasar_market_data.collector.kline_source import KlineSource, SourceError, SourcePaused, SourceRateLimited
 from quasar_market_data.collector.shared_server_time import (
     DEFAULT_REFRESH_AFTER_MS,
     ServerTimeProvider,
     SharedServerTime,
 )
-from quasar_market_data.domain.closed_candles import DEFAULT_PUBLICATION_DELAY_MS
+from quasar_market_data.domain.closed_candles import DEFAULT_PUBLICATION_DELAY_MS, describe_invalid
 from quasar_market_data.domain.reconcile import attempt_limit, clock_lead_slots
 from quasar_market_data.domain.schedule import cycles_skipped, newest_expected_open_ms, next_wake_ms
 from quasar_market_data.domain.server_time import DEFAULT_TIME_TRUST, TimeTrustConfig
@@ -74,6 +79,7 @@ class SymbolResult:
     last_write: WriteReport | None
     conflict_open_times: tuple[int, ...] | None
     last_problem: str | None
+    invalid_detail: tuple[str, ...] = ()  # one line per closed candle that failed validation, by open time (CR-5)
 
 
 @dataclass(frozen=True)
@@ -157,10 +163,12 @@ async def collect_symbol(
     inserted = 0
     last_write: WriteReport | None = None
     problem: str | None = None
+    invalid_seen: dict[int, str] = {}  # open time -> description, by the latest classification of the slot
 
     def result(outcome: SymbolOutcome) -> SymbolResult:
         conflicts = tuple(sorted(c.incoming.key.open_time_ms for c in last_write.conflicts)) if last_write else ()
-        return SymbolResult(config.symbol, outcome, attempts, inserted, last_write, conflicts, problem)
+        detail = tuple(text for _, text in sorted(invalid_seen.items()))
+        return SymbolResult(config.symbol, outcome, attempts, inserted, last_write, conflicts, problem, detail)
 
     while True:
         if stop.is_set():
@@ -169,11 +177,21 @@ async def collect_symbol(
         try:
             attempt_config = config if limit_for_attempt is None else replace(config, limit=limit_for_attempt())
             report = await fetch_once(source, sink, attempt_config, clock, server_time=server_time)
-        except (SourceError, KlineParseError, CandleWriteOutcomeUnknown, CandleWriteNotStored) as error:
+        except (
+            SourceError,
+            KlineParseError,
+            CandleWriteOutcomeUnknown,
+            CandleWriteNotStored,
+            CandleWriteBusy,
+        ) as error:
             problem = str(error) or type(error).__name__
-            if target_open_ms is None:
-                return result(SymbolOutcome.GAVE_UP)
+            if target_open_ms is None or isinstance(error, (SourceRateLimited, SourcePaused)):
+                return result(SymbolOutcome.GAVE_UP)  # a 429/418 or a running pause: another attempt cannot succeed
         else:
+            for judged_valid in report.selection.eligible:  # only a verdict clears a finding: pending judges nothing
+                invalid_seen.pop(judged_valid.key.open_time_ms, None)
+            for item in report.selection.invalid:
+                invalid_seen[item.candle.key.open_time_ms] = describe_invalid(item)
             if observe_forming is not None:
                 returned = [c.key.open_time_ms for c in (*report.selection.eligible, *report.selection.pending)]
                 if returned:

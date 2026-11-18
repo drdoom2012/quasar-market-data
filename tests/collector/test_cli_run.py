@@ -18,7 +18,7 @@ from quasar_market_data.collector.collection_loop import (
     SymbolOutcome,
     SymbolResult,
 )
-from quasar_market_data.collector.kline_source import KlineSource, SourceError
+from quasar_market_data.collector.kline_source import KlineSource, SourceError, SourceRateLimited
 from quasar_market_data.config.settings import DEFAULT_CONFIG_PATH, load_settings
 from quasar_market_data.domain.reconcile import steady_state_limit_needed
 from quasar_market_data.domain.server_time import ServerTimeObservation
@@ -31,6 +31,7 @@ from tests.collector.fetch_fakes import (
     ControlledSink,
     FakeClock,
     FakeSource,
+    closed_rows,
     forming_rows,
 )
 from tests.collector.manual_time import assert_no_leftover_tasks
@@ -184,6 +185,16 @@ def test_the_request_spacing_is_applied(db: Path) -> None:
     assert run_cli(db, source, clock, sleep, min_request_interval_ms=200) == 0
     assert len(starts) == 2 and starts[1] - starts[0] >= 200_000_000
     assert 200 in sleep.calls
+
+
+def test_a_429_pauses_the_candle_requests_of_the_following_rounds(db: Path) -> None:
+    """Plan CR-3: ``run`` wires one ``RateLimitPause``; the next rounds, five minutes apart, send nothing while it runs."""
+    clock = FakeClock()
+    answer = SourceRateLimited("429", retry_after_ms=30 * 60_000, banned=False)
+    source = FakeSource(clock, forming_rows(), klines_error=answer)
+    sleep = stop_on_sleep(clock, 4)  # four rounds: at 0, 5, 10 and 15 minutes, all inside the 30 minute pause
+    assert run_cli(db, source, clock, sleep) == 0
+    assert len(source.kline_calls) == 1
 
 
 def test_a_fatal_storage_error_exits_1(
@@ -485,6 +496,51 @@ def test_round_lines_list_conflicts_and_problems(capsys: pytest.CaptureFixture[s
     )
     assert lines[1] == "  A collected attempts=1 conflicts=5,7 problem=-"
     assert lines[2] == "  B gave_up attempts=6 conflicts=- problem=target not confirmed (pending=1, invalid=0)"
+
+
+def _invalid_lines(count: int) -> tuple[str, ...]:
+    return tuple(f"invalid candle symbol=A timeframe=5m open_time_ms={n} HIGH_BELOW_LOW(high): x" for n in range(count))
+
+
+def test_invalid_candles_are_warned_on_stderr_and_the_stdout_lines_stay_as_they_were(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plain = SymbolResult("A", SymbolOutcome.COLLECTED, 1, 2, None, (), None, _invalid_lines(2))
+    cli._print_round(RoundReport(None, 1, (plain,), ()))
+    captured = capsys.readouterr()
+    assert len(captured.out.splitlines()) == 1  # a plain `collected` result still prints no line of its own
+    assert captured.err.splitlines() == ["warning: " + line for line in _invalid_lines(2)]
+
+
+def test_more_than_five_invalid_candles_of_a_symbol_end_in_one_overflow_line(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    result = SymbolResult("A", SymbolOutcome.GAVE_UP, 6, 0, None, (), "target not confirmed", _invalid_lines(8))
+    cli._print_round(RoundReport(None, 1, (result,), ()))
+    err = capsys.readouterr().err.splitlines()
+    assert err[:5] == ["warning: " + line for line in _invalid_lines(5)]
+    assert err[5] == "warning: invalid candles of A: ... and 3 more"
+    assert len(err) == 6
+
+
+def test_no_invalid_candle_leaves_stderr_empty(capsys: pytest.CaptureFixture[str]) -> None:
+    cli._print_round(RoundReport(None, 1, (SymbolResult("A", SymbolOutcome.COLLECTED, 1, 2, None, (), None),), ()))
+    assert capsys.readouterr().err == ""
+
+
+def test_a_run_names_an_invalid_older_candle_of_the_window_on_stderr(
+    db: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rows = closed_rows()
+    older = int(rows[5][0])
+    rows[5][2] = "1"
+    clock = FakeClock()
+    source = FakeSource(clock, rows)
+    assert run_cli(db, source, clock, stop_on_sleep(clock, 2)) == 0
+    captured = capsys.readouterr()
+    assert f"warning: invalid candle symbol={SYMBOL} timeframe=5m open_time_ms={older} HIGH_BELOW" in captured.err
+    assert "invalid candle" not in captured.out  # the documented stdout lines are unchanged
+    assert candle_count(db) == len(rows) - 1  # nothing invalid was stored
 
 
 def test_a_foreign_database_file_exits_1_untouched_and_opens_nothing(

@@ -118,11 +118,23 @@ def test_attempt_limit_examples() -> None:
     assert al(AS_OF, t(-5)) == 100
 
 
+def test_a_clock_behind_the_oldest_wanted_slot_gives_the_configured_limit_not_an_error() -> None:
+    """F-13: a wall clock that stepped back past the oldest wanted slot is not a reason to end the run. The limit is
+    only a number of rows to ask for; whether a row is closed is judged by the server time, not by this clock."""
+    assert al(AS_OF, F0 + TF) == 100
+    assert al(AS_OF, F0 + 500 * TF) == 100
+    assert al(AS_OF, F0 + TF, d=1) == 3  # 1 + the reach margin: never below what the newest slots need
+    assert al(AS_OF, F0 + TF, d=10) == 10
+    assert al(F0, F0, d=1) == 3  # the clock exactly at the oldest wanted slot (valid before): 1 + margin
+    assert al(F0 + 1, F0, d=1) == 3
+    assert al(F0 - TF, F0, d=1) == 3  # one slot behind: the first stepped value
+    assert al(F0, F0 + TF, d=100, m=50) == 50  # the cap binds while the clock is behind
+    assert al(F0 - 1000 * TF, F0, d=1, m=4) == 3  # the smallest allowed max_limit is 4, above 1 + margin
+
+
 def test_attempt_limit_rejects_bad_input() -> None:
     with pytest.raises(ValueError):
-        al(AS_OF, WS + 1)
-    with pytest.raises(ValueError):
-        al(AS_OF, F0 + TF)
+        al(AS_OF, WS + 1)  # not aligned: a programming error, unlike a clock that stepped back
     with pytest.raises(TypeError):
         al(AS_OF, float(WS))  # type: ignore[arg-type]
     with pytest.raises(TypeError):

@@ -9,18 +9,26 @@ import pytest
 from quasar_market_data.api.database import read_ingest as read_ingest_with_readability
 from quasar_market_data.api.database import read_ready
 from quasar_market_data.api.errors import ApiError
-from quasar_market_data.api.health_reader import _NEWEST, _NEXT_SERIES, StoredSeries, read_stored_series
+from quasar_market_data.api.health_reader import (
+    _CANDLE_CONFLICT_PROBE,
+    _NEWEST,
+    _NEXT_SERIES,
+    StoredSeries,
+    read_stored_series,
+)
 from quasar_market_data.storage.connection import open_reader, open_writer
 from quasar_market_data.storage.migrate import migrate
 from quasar_market_data.storage.schema import SCHEMA_VERSION
-from tests.api.seed import AT, MIGRATED_AT, SYMBOL, VENUE, insert_candle, make_database, register
+from tests.api.seed import AT, MIGRATED_AT, SYMBOL, VENUE, insert_candle, insert_conflict, make_database, register
 
 TF = 300_000
 S = 1792643400000
+CUTOFF = S + 40 * TF  # a conflict counts when its slot is newer than this
 
 
 def read_ingest(path: Path, **kwargs: Any) -> tuple[StoredSeries, ...]:
     """The series part of ``database.read_ingest`` (its readability facts are tested in test_readability_rows)."""
+    kwargs.setdefault("candle_conflicts_after_ms", CUTOFF)
     return read_ingest_with_readability(path, as_of_ms=AT, **kwargs)[0]
 
 
@@ -169,7 +177,7 @@ def test_cursor_handles_prefix_colliding_and_unicode_keys(tmp_path: Path) -> Non
     try:
         expected = _oracle(reader)
         assert len(expected) == 4 * 6 * 3  # no series was skipped or repeated by the cursor
-        assert read_stored_series(reader) == expected
+        assert read_stored_series(reader, CUTOFF) == expected
     finally:
         reader.close()
 
@@ -234,8 +242,8 @@ def test_work_depends_on_series_not_on_rows(tmp_path: Path) -> None:
     _bulk(few, [3] * 600)
     _bulk(uneven, [200_000] + [1] * 200 + [300] * 399)
 
-    few_steps = _steps(few, read_stored_series)
-    uneven_steps = _steps(uneven, read_stored_series)
+    few_steps = _steps(few, lambda conn: read_stored_series(conn, CUTOFF))
+    uneven_steps = _steps(uneven, lambda conn: read_stored_series(conn, CUTOFF))
 
     assert uneven_steps < 2 * few_steps
     # the test can fail: a reader that scans every row is far outside the bound on the same databases
@@ -248,14 +256,20 @@ def test_discovery_statement_plan_has_no_table_scan(tmp_path: Path) -> None:
     try:
         plans = [
             " ".join(row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}", args).fetchall())
-            for sql, args in ((_NEXT_SERIES, ("", "", "", -1)), (_NEWEST, ("a", "b", "c")))
+            for sql, args in (
+                (_NEXT_SERIES, ("", "", "", -1)),
+                (_NEWEST, ("a", "b", "c")),
+                (_CANDLE_CONFLICT_PROBE, ("a", "b", "c", 0)),
+            )
         ]
     finally:
         conn.close()
 
-    for plan in plans:
+    for plan in plans[:2]:
         assert "SEARCH candles USING PRIMARY KEY" in plan or "SEARCH candles USING COVERING INDEX" in plan, plan
         assert "SCAN candles" not in plan, plan
+    assert "SEARCH candle_conflicts USING COVERING INDEX candle_conflicts_slot" in plans[2], plans[2]
+    assert "SCAN" not in plans[2], plans[2]  # the probe seeks the conflict index, whatever the number of old conflicts
 
 
 class WriterAfterNthSeries:
@@ -278,6 +292,8 @@ class WriterAfterNthSeries:
                 )  # a series that did not exist, sorting after the cursor
                 insert_candle(writer, slot(60), symbol="S0000/USDT:USDT")  # newer data, series already read
                 insert_candle(writer, slot(70), symbol="S0009/USDT:USDT")  # newer data, series not yet read
+                insert_conflict(writer, slot(60), 0, symbol="S0000/USDT:USDT")  # a conflict on a series already read
+                insert_conflict(writer, slot(70), 0, symbol="S0009/USDT:USDT")  # a conflict on one not yet read
                 writer.close()
         return cursor
 
@@ -288,11 +304,62 @@ def test_snapshot_is_consistent_while_a_writer_commits(tmp_path: Path) -> None:
     expected = tuple(StoredSeries(VENUE, f"S{i:04d}/USDT:USDT", "5m", slot(1)) for i in range(10))
     reader = open_reader(path)
     try:
-        seen = read_stored_series(WriterAfterNthSeries(reader, path, after=3))  # type: ignore[arg-type]
+        seen = read_stored_series(WriterAfterNthSeries(reader, path, after=3), CUTOFF)  # type: ignore[arg-type]
     finally:
         reader.close()
 
     assert seen == expected  # no new series, no newer newest_open_time_ms, from the first or the last series
     after = read_ingest(path)
     assert len(after) == 11
-    assert StoredSeries(VENUE, "S0009/USDT:USDT", "5m", slot(70)) in after
+    assert StoredSeries(VENUE, "S0009/USDT:USDT", "5m", slot(70), conflicted=True) in after
+    assert (
+        StoredSeries(VENUE, "S0000/USDT:USDT", "5m", slot(60), conflicted=True) in after
+    )  # visible to a new read only
+
+
+def _conflicted(path: Path, **kwargs: Any) -> dict[str, bool]:
+    return {series.symbol: series.conflicted for series in read_ingest(path, **kwargs)}
+
+
+def test_a_series_is_conflicted_only_by_a_conflict_newer_than_the_cut_off(tmp_path: Path) -> None:
+    path = make_database(tmp_path / "market.db")
+    writer = open_writer(path)
+    try:
+        for symbol in ("NONE", "OLD", "AT", "NEW", "ONEMS"):
+            insert_candle(writer, slot(100), symbol=symbol)
+        for variant in range(30):  # many old conflicts: they must not count and must not slow the probe
+            insert_conflict(writer, slot(10), variant, symbol="OLD")  # older than the cut-off (slot 40)
+        insert_conflict(writer, slot(40), 0, symbol="AT")  # exactly at the cut-off: not newer
+        insert_conflict(writer, slot(41), 0, symbol="NEW")
+        insert_conflict(writer, CUTOFF + 1, 0, symbol="ONEMS")  # one millisecond after it counts
+    finally:
+        writer.close()
+
+    assert _conflicted(path) == {"AT": False, "NEW": True, "NONE": False, "OLD": False, "ONEMS": True}
+
+
+def test_a_conflict_counts_for_a_retired_stale_and_other_timeframe_series(tmp_path: Path) -> None:
+    path = make_database(tmp_path / "market.db")
+    writer = open_writer(path)
+    try:
+        insert_candle(writer, slot(1), symbol="STALE")  # the newest candle is far behind the conflict's slot
+        insert_candle(writer, slot(100), symbol="ONEMIN", timeframe="1m")
+        insert_conflict(writer, slot(50), 0, symbol="STALE")
+        insert_conflict(writer, slot(60), 0, symbol="ONEMIN", timeframe="1m")
+    finally:
+        writer.close()
+
+    assert _conflicted(path) == {"ONEMIN": True, "STALE": True}
+
+
+def test_a_conflict_of_another_series_does_not_leak_into_a_neighbour(tmp_path: Path) -> None:
+    path = make_database(tmp_path / "market.db")
+    writer = open_writer(path)
+    try:
+        for symbol in ("A", "AB", "B"):  # prefix-colliding names
+            insert_candle(writer, slot(100), symbol=symbol)
+        insert_conflict(writer, slot(60), 0, symbol="AB")
+    finally:
+        writer.close()
+
+    assert _conflicted(path) == {"A": False, "AB": True, "B": False}
