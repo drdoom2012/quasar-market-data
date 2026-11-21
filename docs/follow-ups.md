@@ -232,7 +232,9 @@ was found, what is wrong, and a suggested fix. Remove an entry when it is fixed 
 
 ## From the overview dashboard redesign (2026-11-06)
 
-### F-24. The symbol detail page does not exist; the overview links to it — **closed** by the symbol detail (2026-11-06, `docs/superpowers/specs/2026-11-06-symbol-detail-design.md`)
+### F-24. The symbol detail page does not exist; the overview links to it — **closed** by the symbol detail (2026-11-06)
+
+- **Note (2026-11-21):** the symbol overview and its symbol detail were removed without replacement (ADR-0003 amendment A-9). The paths below and the symbol detail design exist only in git history (readable at commit `6c99185`).
 
 - **Where:** `tools/symbol_overview/page.html` (every name in "Needs attention" and "Healthy" links to `#/symbol/<symbol>?venue=...&timeframe=...`).
 - **What:** the links lead nowhere (the hash changes, nothing is drawn). The 30-day strips, the strip legend, the per-symbol history start and the per-symbol funding line were removed from the overview by the redesign (they live in git history, in the commit before `feat(overview): redesign the page as a dashboard`); `/overview.json` still carries `strip`, `oldest_*`, `newest_*` and the funding fields. A tool that hangs or a tunnel that stalls now shows the error state after 90 s instead of waiting for ever.

@@ -1,10 +1,8 @@
-.PHONY: collector api overview wait-api dev dev-api test lint typecheck imports check live simulate bench bench-health bench-health-oi bench-indicators bench-oi-write bench-overview images compose-test
+.PHONY: collector api dev test lint typecheck imports check live simulate bench bench-health bench-health-oi bench-indicators bench-oi-write images compose-test
 
-# Local development: the Collector, the API and the symbol overview page, each its own process (README, "Locally").
-# CONFIG is the file both processes read; API_URL must match [api] host and port in it (it is only used by the page).
+# Local development: the Collector and the API, each its own process (README, "Locally").
+# CONFIG is the file both processes read.
 CONFIG ?= config/quasar.toml
-API_URL ?= http://localhost:8000
-UI_PORT ?= 8765
 
 collector:
 	uv run quasar-collector run $(CONFIG)
@@ -12,25 +10,12 @@ collector:
 api:
 	uv run quasar-api serve $(CONFIG)
 
-overview:
-	uv run python -m tools.symbol_overview --api-url $(API_URL) --port $(UI_PORT)
-
-# Waits until the API answers /health; the page is started after it so that it does not open onto errors.
-wait-api:
-	@until curl -sf $(API_URL)/health >/dev/null; do sleep 1; done
-
-# All three in one terminal (mprocs.yaml): s start, x stop, r restart the selected one, q quit. Output also goes to logs/.
+# Both in one terminal (mprocs.yaml): s start, x stop, r restart the selected one, q quit. Output also goes to logs/.
 # Closing the terminal or quitting stops every process; nothing keeps running in the background.
 dev:
 	@command -v mprocs >/dev/null || { echo "mprocs is not installed: brew install mprocs" >&2; exit 1; }
 	@mkdir -p logs
 	mprocs --log-dir logs --log-mode truncate
-
-# The API and the page only, over the database that is already in CONFIG (no Collector, nothing is written).
-dev-api:
-	@command -v mprocs >/dev/null || { echo "mprocs is not installed: brew install mprocs" >&2; exit 1; }
-	@mkdir -p logs
-	mprocs --log-dir logs --log-mode truncate --names api,ui "make api" "make wait-api overview"
 
 test:
 	uv run pytest
@@ -78,25 +63,10 @@ bench-indicators:
 bench-oi-write:
 	uv run python tools/bench_open_interest_write.py --schema src/quasar_market_data/storage/migrations/001_schema_v1.sql --schema src/quasar_market_data/storage/migrations/002_open_interest.sql --schema src/quasar_market_data/storage/migrations/003_funding_rate.sql --schema src/quasar_market_data/storage/migrations/004_readability.sql --max-p99-ms 50
 
-# One refresh of the symbol overview against a served API on a generated database in a fresh temp dir (OI-6 spec 7); not part of `check`.
-# SERIES symbols; OVERVIEW_PROFILE smoke | target (target = 100 000 candle rows per series, the size of bench-health's target:
-# at 600 series tens of minutes and several GB of temp disk); OI_MODE proxy (G0: /v1/coverage stands in for the open interest
-# call) | real (/v1/open-interest/coverage). ARGS carries the rest, for example ARGS="--stress", ARGS="--l-tunnel-ms 40",
-# ARGS="--refreshes 3 --sustained-minutes 0". FUNDING_MODE off | real (FR-6: the API runs with [funding_rate]; every refresh is run
-# with and without the funding phase, alternating, and the total time and the time of each phase are printed to stderr).
-SERIES ?= 300
-OVERVIEW_PROFILE ?= smoke
-OI_MODE ?= real
-FUNDING_MODE ?= off
-ARGS ?=
-bench-overview:
-	uv run python -m tests.api.bench_overview_refresh --series $(SERIES) --profile $(OVERVIEW_PROFILE) --oi-mode $(OI_MODE) --funding-mode $(FUNDING_MODE) $(ARGS)
-
-# Builds the collector, api and overview images (linux/amd64) with local tags; needs Docker, not part of `check`.
+# Builds the collector and api images (linux/amd64) with local tags; needs Docker, not part of `check`.
 images:
 	docker build --platform linux/amd64 --target collector -t quasar-market-data-collector:local .
 	docker build --platform linux/amd64 --target api -t quasar-market-data-api:local .
-	docker build --platform linux/amd64 --target overview -t quasar-market-data-overview:local .
 
 # Images, the Compose file and the isolation test against the running production project (S21); not part of `check`.
 # The isolation tests need a stock Linux Docker Engine (not OrbStack or Docker Desktop).

@@ -71,7 +71,7 @@ Collector and API are **separate processes**, built from one repository and depl
 | HTTP interface | FastAPI |
 | Persistence | SQLite in WAL mode |
 | Async orchestration | `asyncio` |
-| Deployment | Docker Compose; separate Collector, API and overview services |
+| Deployment | Docker Compose; separate Collector and API services |
 
 These are implementation choices, not guarantees of exchange capabilities or data precision. Exchange support and data semantics must be verified per venue and data type.
 
@@ -182,8 +182,8 @@ Query limits, pagination, errors, response schemas and freshness semantics belon
 
 ## 9. Operational model and security
 
-- One repository; the data core is two independent Docker services/images or entrypoints: `collector` and `api`. The symbol overview page (`tools/symbol_overview`) is a third service with its own image: a read-only consumer of the API over HTTP, with no volume and no route out.
-- Collector can run without API or the overview; restarting/deploying API must not restart Collector; restarting the overview restarts neither.
+- One repository; two independent Docker services/images or entrypoints: `collector` and `api`. The repository has no user interface: the symbol overview page that was a third service was removed on 2026-11-21 (ADR-0003 amendment A-9).
+- Collector can run without API; restarting/deploying API must not restart Collector.
 - Collector and API both access one local persistent SQLite volume, with API read-only at the SQLite connection level.
 - Structured logs, counters and health checks for ingest lag, coverage, adapter failures, retries and backlog.
 - No private trading credentials or trading functionality; public data endpoints require no trade keys.
