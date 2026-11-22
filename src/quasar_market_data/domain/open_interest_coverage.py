@@ -23,6 +23,7 @@ from quasar_market_data.domain.freshness import Freshness, SeriesFreshness
 from quasar_market_data.domain.open_interest_cadence import MAX_CADENCE, open_interest_cadence
 from quasar_market_data.domain.open_interest_request import RETRIEVAL_HORIZON_MS
 from quasar_market_data.domain.open_interest_schedule import expected_after_ms
+from quasar_market_data.domain.slot_pieces import Piece, align_up, merged, plain_pieces
 from quasar_market_data.domain.timeframe import Timeframe
 from quasar_market_data.domain.timestamps import MAX_TIMESTAMP_MS, ensure_timestamp_ms
 
@@ -109,8 +110,7 @@ def _check_rule(rule: OpenInterestRule) -> None:
         raise TypeError(f"rule must be OpenInterestRule, got {type(rule).__name__}")
 
 
-def open_interest_slot_states(
-    *,
+def _check_span_inputs(
     start: int,
     end: int,
     stored: AbstractSet[int],
@@ -118,14 +118,9 @@ def open_interest_slot_states(
     newest_time_ms: int,
     as_of_ms: int,
     rule: OpenInterestRule,
-) -> tuple[tuple[int, OpenInterestSlotState], ...]:
-    """Return ``(time_ms, state)`` for every slot of ``[start, end)`` at ``as_of_ms``, ascending.
-
-    ``stored`` and ``conflicts`` hold the ``time_ms`` of the rows and of the conflict records inside the span;
-    ``newest_time_ms`` is the newest stored ``time_ms`` of the whole series (it may lie outside the span, and
-    must be in ``stored`` when inside it). Raises ``TypeError`` or ``ValueError`` for wrong types, misaligned or
-    out-of-range inputs and inconsistent facts, so a caller bug never becomes a wrong count.
-    """
+) -> tuple[int, int, int, int, int]:
+    """The checks of ``open_interest_slot_states`` before its loop (first error wins); returns the checked
+    ``(step, as_of, first, last, newest)``."""
     _check_rule(rule)
     step = rule.period.milliseconds
     as_of = ensure_timestamp_ms(as_of_ms, "as_of_ms")
@@ -151,46 +146,54 @@ def open_interest_slot_states(
             raise ValueError(f"stored contains {time_ms}, newer than newest_time_ms {newest}")
     if first <= newest < last and newest not in stored:
         raise ValueError(f"newest_time_ms {newest} is inside the span but not in stored")
+    return step, as_of, first, last, newest
+
+
+def _unrecorded_state(
+    time_ms: int, newest: int, as_of: int, horizon_start: int, rule: OpenInterestRule
+) -> OpenInterestSlotState:
+    """The state of a slot with neither a row nor a conflict record (rules 3 to 6 of the module docstring)."""
+    expected_at = time_ms + rule.expected_after_ms
+    if expected_at > as_of:
+        return OpenInterestSlotState.NOT_YET_EXPECTED
+    if time_ms < horizon_start:
+        return OpenInterestSlotState.NO_LONGER_RECOVERABLE
+    if time_ms > newest:
+        late = as_of <= expected_at + rule.lag_threshold_ms
+        return OpenInterestSlotState.DUE if late else OpenInterestSlotState.STALE
+    return OpenInterestSlotState.MISSING
+
+
+def open_interest_slot_states(
+    *,
+    start: int,
+    end: int,
+    stored: AbstractSet[int],
+    conflicts: AbstractSet[int],
+    newest_time_ms: int,
+    as_of_ms: int,
+    rule: OpenInterestRule,
+) -> tuple[tuple[int, OpenInterestSlotState], ...]:
+    """Return ``(time_ms, state)`` for every slot of ``[start, end)`` at ``as_of_ms``, ascending.
+
+    ``stored`` and ``conflicts`` hold the ``time_ms`` of the rows and of the conflict records inside the span;
+    ``newest_time_ms`` is the newest stored ``time_ms`` of the whole series (it may lie outside the span, and
+    must be in ``stored`` when inside it). Raises ``TypeError`` or ``ValueError`` for wrong types, misaligned or
+    out-of-range inputs and inconsistent facts, so a caller bug never becomes a wrong count.
+    """
+    step, as_of, first, last, newest = _check_span_inputs(start, end, stored, conflicts, newest_time_ms, as_of_ms, rule)
 
     horizon_start = as_of - rule.retrieval_horizon_ms
     states: list[tuple[int, OpenInterestSlotState]] = []
     for time_ms in range(first, last, step):
-        expected_at = time_ms + rule.expected_after_ms
         if time_ms in conflicts:
             state = OpenInterestSlotState.CONFLICTED
         elif time_ms in stored:
             state = OpenInterestSlotState.PRESENT
-        elif expected_at > as_of:
-            state = OpenInterestSlotState.NOT_YET_EXPECTED
-        elif time_ms < horizon_start:
-            state = OpenInterestSlotState.NO_LONGER_RECOVERABLE
-        elif time_ms > newest:
-            late = as_of <= expected_at + rule.lag_threshold_ms
-            state = OpenInterestSlotState.DUE if late else OpenInterestSlotState.STALE
         else:
-            state = OpenInterestSlotState.MISSING
+            state = _unrecorded_state(time_ms, newest, as_of, horizon_start, rule)
         states.append((time_ms, state))
     return tuple(states)
-
-
-def _count(states: tuple[tuple[int, OpenInterestSlotState], ...], slots: int) -> OpenInterestCoverage:
-    counts: dict[OpenInterestSlotState, int] = dict.fromkeys(OpenInterestSlotState, 0)
-    conflicted_times: set[int] = set()
-    for time_ms, state in states:
-        counts[state] += 1
-        if state is OpenInterestSlotState.CONFLICTED:
-            conflicted_times.add(time_ms)
-    return OpenInterestCoverage(
-        slots=slots,
-        present=counts[OpenInterestSlotState.PRESENT],
-        conflicted=counts[OpenInterestSlotState.CONFLICTED],
-        not_yet_expected=counts[OpenInterestSlotState.NOT_YET_EXPECTED],
-        no_longer_recoverable=counts[OpenInterestSlotState.NO_LONGER_RECOVERABLE],
-        due=counts[OpenInterestSlotState.DUE],
-        stale=counts[OpenInterestSlotState.STALE],
-        missing=counts[OpenInterestSlotState.MISSING],
-        conflicted_times=frozenset(conflicted_times),
-    )
 
 
 def classify_open_interest_span(
@@ -203,8 +206,11 @@ def classify_open_interest_span(
     as_of_ms: int,
     rule: OpenInterestRule,
 ) -> OpenInterestCoverage:
-    """Count the states of the slots of ``[start, end)`` (see ``open_interest_slot_states``)."""
-    states = open_interest_slot_states(
+    """Count the states of the slots of ``[start, end)`` (see ``open_interest_slot_states``).
+
+    The same classifier as ``classify_open_interest_runs`` (INV-095): the counts of both endpoints agree by construction.
+    """
+    return classify_open_interest_runs(
         start=start,
         end=end,
         stored=stored,
@@ -212,8 +218,7 @@ def classify_open_interest_span(
         newest_time_ms=newest_time_ms,
         as_of_ms=as_of_ms,
         rule=rule,
-    )
-    return _count(states, (end - start) // rule.period.milliseconds)
+    ).coverage
 
 
 @dataclass(frozen=True)
@@ -233,18 +238,6 @@ class OpenInterestRunCoverage:
     runs: tuple[OpenInterestRun, ...]
 
 
-def _group_runs(states: tuple[tuple[int, OpenInterestSlotState], ...], step: int) -> tuple[OpenInterestRun, ...]:
-    runs: list[OpenInterestRun] = []
-    for time_ms, state in states:
-        if state is OpenInterestSlotState.PRESENT:
-            continue
-        if runs and runs[-1].state is state and runs[-1].end_ms == time_ms:
-            runs[-1] = OpenInterestRun(state, runs[-1].start_ms, time_ms + step)
-        else:
-            runs.append(OpenInterestRun(state, time_ms, time_ms + step))
-    return tuple(runs)
-
-
 def classify_open_interest_runs(
     *,
     start: int,
@@ -255,18 +248,52 @@ def classify_open_interest_runs(
     as_of_ms: int,
     rule: OpenInterestRule,
 ) -> OpenInterestRunCoverage:
-    """Counts and runs of ``[start, end)`` from one call of ``open_interest_slot_states`` (contract 6.6)."""
-    states = open_interest_slot_states(
-        start=start,
-        end=end,
-        stored=stored,
-        conflicts=conflicts,
-        newest_time_ms=newest_time_ms,
-        as_of_ms=as_of_ms,
-        rule=rule,
+    """Counts and runs of ``[start, end)`` (contract 6.6); the result of ``open_interest_slot_states`` without classifying
+    every slot.
+
+    The slots with a record are counted with set arithmetic. The state of a slot without a record depends on its time
+    only and changes at four times (below), so those slots are cut there and evaluated once per piece with the
+    rule of ``open_interest_slot_states`` (``_unrecorded_state``). The same checks run first, in the same order.
+    """
+    step, as_of, first, last, newest = _check_span_inputs(start, end, stored, conflicts, newest_time_ms, as_of_ms, rule)
+    horizon_start = as_of - rule.retrieval_horizon_ms
+
+    def plain_state(time_ms: int) -> OpenInterestSlotState:
+        return _unrecorded_state(time_ms, newest, as_of, horizon_start, rule)
+
+    # plain_state changes at: the first slot with expected_at > as_of; the first slot not before the horizon; the first
+    # slot after the newest row (redundant while the newest row inside the span, which the checks require, is a
+    # recorded slot; kept so that plain_state is right on its own); the first slot with as_of <= expected_at + lag.
+    pieces: list[Piece[OpenInterestSlotState]] = plain_pieces(
+        first,
+        last,
+        step,
+        stored | conflicts,
+        (
+            align_up(as_of - rule.expected_after_ms + 1, step),
+            align_up(horizon_start, step),
+            newest + step,
+            align_up(as_of - rule.expected_after_ms - rule.lag_threshold_ms, step),
+        ),
+        plain_state,
     )
-    step = rule.period.milliseconds
-    return OpenInterestRunCoverage(_count(states, (end - start) // step), _group_runs(states, step))
+    counts: dict[OpenInterestSlotState, int] = dict.fromkeys(OpenInterestSlotState, 0)
+    for piece_start, piece_end, state in pieces:
+        counts[state] += (piece_end - piece_start) // step
+    pieces += [(time_ms, time_ms + step, OpenInterestSlotState.CONFLICTED) for time_ms in conflicts]
+    coverage = OpenInterestCoverage(
+        slots=(last - first) // step,
+        present=len(stored) - len(stored & conflicts),
+        conflicted=len(conflicts),
+        not_yet_expected=counts[OpenInterestSlotState.NOT_YET_EXPECTED],
+        no_longer_recoverable=counts[OpenInterestSlotState.NO_LONGER_RECOVERABLE],
+        due=counts[OpenInterestSlotState.DUE],
+        stale=counts[OpenInterestSlotState.STALE],
+        missing=counts[OpenInterestSlotState.MISSING],
+        conflicted_times=frozenset(conflicts),
+    )
+    runs = tuple(OpenInterestRun(state, piece_start, piece_end) for piece_start, piece_end, state in merged(pieces))
+    return OpenInterestRunCoverage(coverage, runs)
 
 
 def open_interest_freshness(newest_time_ms: int, as_of_ms: int, rule: OpenInterestRule) -> SeriesFreshness:

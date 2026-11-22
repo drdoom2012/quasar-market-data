@@ -23,6 +23,29 @@ class SpanCoverage:
         return self.conflicted == 0 and self.unavailable == 0 and self.missing == 0 and self.beyond_stored == 0
 
 
+def check_span_inputs(
+    start: int,
+    end: int,
+    timeframe_ms: int,
+    candles: AbstractSet[int],
+    conflicts: AbstractSet[int],
+    unavailable: AbstractSet[int],
+) -> None:
+    """The checks of ``span_slot_states`` (see there), also run by the classifiers that do not visit every slot."""
+    if timeframe_ms <= 0:
+        raise ValueError(f"timeframe_ms must be positive, got {timeframe_ms}")
+    if start % timeframe_ms != 0 or end % timeframe_ms != 0:
+        raise ValueError("start and end must be aligned to the timeframe")
+    if end <= start:
+        raise ValueError(f"the span must not be empty, got [{start}, {end})")
+    for name, members in (("candles", candles), ("conflicts", conflicts), ("unavailable", unavailable)):
+        for open_time in members:
+            if open_time % timeframe_ms != 0:
+                raise ValueError(f"{name} contains the unaligned open time {open_time}")
+            if not start <= open_time < end:
+                raise ValueError(f"{name} contains {open_time}, outside [{start}, {end})")
+
+
 def span_slot_states(
     *,
     start: int,
@@ -41,18 +64,7 @@ def span_slot_states(
     Raises ``ValueError`` before the first item for an empty or misaligned span and for any element outside
     it or misaligned, because a caller bug must not become a wrong count.
     """
-    if timeframe_ms <= 0:
-        raise ValueError(f"timeframe_ms must be positive, got {timeframe_ms}")
-    if start % timeframe_ms != 0 or end % timeframe_ms != 0:
-        raise ValueError("start and end must be aligned to the timeframe")
-    if end <= start:
-        raise ValueError(f"the span must not be empty, got [{start}, {end})")
-    for name, members in (("candles", candles), ("conflicts", conflicts), ("unavailable", unavailable)):
-        for open_time in members:
-            if open_time % timeframe_ms != 0:
-                raise ValueError(f"{name} contains the unaligned open time {open_time}")
-            if not start <= open_time < end:
-                raise ValueError(f"{name} contains {open_time}, outside [{start}, {end})")
+    check_span_inputs(start, end, timeframe_ms, candles, conflicts, unavailable)
 
     def states() -> Iterator[tuple[int, StoredState]]:
         for open_time in range(start, end, timeframe_ms):

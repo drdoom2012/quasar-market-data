@@ -74,7 +74,9 @@ def test_open_interest_statements_select_only_times(tmp_path: Path) -> None:
     for text in reads:
         assert "open_interest_value" not in text
         assert text.lstrip().upper().startswith("SELECT"), text
-        assert re.match(r"SELECT (DISTINCT )?time_ms FROM |SELECT \(SELECT MIN\(time_ms\)", text.lstrip()), text
+        assert re.match(
+            r"SELECT group_concat\((DISTINCT )?time_ms\) FROM |SELECT \(SELECT MIN\(time_ms\)", text.lstrip()
+        ), text
 
 
 def test_the_number_of_statements_does_not_depend_on_the_rows(tmp_path: Path) -> None:

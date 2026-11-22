@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from quasar_market_data.api.candle_reader import UnknownSeries
 from quasar_market_data.api.params import OpenInterestCoverageRequest
+from quasar_market_data.api.stored_times import read_time_set
 from quasar_market_data.domain.open_interest_coverage import (
     OpenInterestRule,
     OpenInterestRunCoverage,
@@ -62,22 +63,19 @@ def _read(
         raise ValueError("the oldest stored time of the series is not aligned to the period")
 
     window = (*series, request.start, request.end)
-    stored = {
-        row[0]
-        for row in conn.execute(
-            "SELECT time_ms FROM open_interest"
-            " WHERE venue = ? AND symbol = ? AND period = ? AND time_ms >= ? AND time_ms < ?",
-            window,
-        ).fetchall()
-    }
-    conflicts = {
-        row[0]
-        for row in conn.execute(
-            "SELECT DISTINCT time_ms FROM open_interest_conflicts"
-            " WHERE venue = ? AND symbol = ? AND period = ? AND time_ms >= ? AND time_ms < ?",
-            window,
-        ).fetchall()
-    }
+    # One aggregated value per fact, not one row per slot: see ``stored_times``.
+    stored = read_time_set(
+        conn,
+        "SELECT group_concat(time_ms) FROM open_interest"
+        " WHERE venue = ? AND symbol = ? AND period = ? AND time_ms >= ? AND time_ms < ?",
+        window,
+    )
+    conflicts = read_time_set(
+        conn,
+        "SELECT group_concat(DISTINCT time_ms) FROM open_interest_conflicts"
+        " WHERE venue = ? AND symbol = ? AND period = ? AND time_ms >= ? AND time_ms < ?",
+        window,
+    )
     runs = classify_open_interest_runs(
         start=request.start,
         end=request.end,

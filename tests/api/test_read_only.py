@@ -165,6 +165,7 @@ def _exercise(client: TestClient) -> None:
     assert client.get(f"/v1/candles?{Q.replace(str(S), str(S + 100 * TF))}").status_code == 200  # beyond stored
     assert client.get(f"/v1/candles?{Q}&end={S + 8 * TF}").status_code == 200  # a gap window
     assert client.get(f"/v1/coverage?{Q}&end={S + 8 * TF}").status_code == 200  # a coverage window
+    assert client.get(f"/v1/open-interest/coverage?{OI_Q}&end={S + 8 * TF}").status_code == 200  # an OI coverage window
     assert client.get("/v1/instruments").status_code == 200  # the configured universe
     assert client.get("/health/ingest").status_code == 200  # the S17 fields and the universe block
 
